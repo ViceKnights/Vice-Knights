@@ -1,3 +1,5 @@
+![Vice Knights](assets/vice-knights-banner.png)
+
 # Vice Knights
 
 ## R4.2 — Native DXR diagnostics and dynamic acceleration structures
