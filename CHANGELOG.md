@@ -1,5 +1,11 @@
 # Changelog
 
+## R4.6 — December 11, 2026
+
+- Added native 1440p and 4K controls with 60, 90 and 120 FPS limits to the cinematic launcher.
+- Published the [incremental R4.5 source patch and profile](releases/R4.6/) with [city measurements and test limitations](releases/R4.6/README.md). The patch requires the local R4.5 source.
+- Verified 101 launcher tests. The serial GPU suite with debug symbols passed 1,225 tests with 84 ignored. Three tests failed in the initial parallel run.
+
 ## R4.2 - 2026-12-11 (validated)
 - Added a dynamic translated-scene diagnostic with changing vertex positions and instance transforms.
 - Exercised BLAS rebuild and refit in both debug and optimized modes: 48 warm epochs, 398,131,200 ray results, zero fallbacks.

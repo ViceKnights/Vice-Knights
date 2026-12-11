@@ -2,6 +2,19 @@
 
 # Vice Knights
 
+## R4.6 — Native performance launcher
+
+[Source patch](releases/R4.6/Vice-Knights-R46.patch) · [Build instructions and test results](releases/R4.6/README.md) · [Example profile](releases/R4.6/ViceKnights.native4k.example) · [Changelog](releases/R4.6/CHANGELOG.md)
+
+The cinematic launcher now offers native 1440p and 4K with 60, 90 and 120 FPS limits. Use **R** for resolution and **F** for the frame limit. The patch requires the local R4.5 launcher source. It cannot be applied directly to a stock ReVIctory checkout or the R4.2 patch set below.
+
+| Native DLAA | Rendered FPS | Frames over 100 ms |
+| --- | ---: | ---: |
+| 1440p | 17.22 | 17 |
+| 4K | 15.13 | 21 |
+
+These short, stationary city samples ran in the background on an RTX 4080 SUPER with frame generation off. The runtime reported skipped draws and dispatches. **Native 4K60 remains a goal.** The [measurement notes](releases/R4.6/README.md#city-measurements) cover test conditions and the remaining rendering issues.
+
 ## R4.2 — Native DXR diagnostics and dynamic acceleration structures
 
 **Modified:** 2026-12-11
@@ -130,7 +143,8 @@ For R4.2 apply the incremental patch after R4.1 and follow the [dynamic test ins
 | R4.2 dynamic BLAS rebuild/refit and TLAS updates | Validated on RTX 4080 SUPER |
 | GPU-driven acceleration structure scheduling and clustered geometry | Research planned |
 | Trinity and UniMemory integration | Research planned; not included |
-| Native 3840 × 2160 at 60 FPS | Gameplay target; not demonstrated |
+| R4.6 native launcher controls | Verified at 1440p and 4K |
+| Native 3840 × 2160 at 60 FPS | 15.13 FPS in the R4.6 background city sample |
 
 See [CHANGELOG.md](CHANGELOG.md) for the milestone history and [PROVENANCE.md](PROVENANCE.md) for the exact limits of this contribution.
 
