@@ -1,0 +1,340 @@
+diff --git a/apps/victory/cinema/brand.rc b/apps/victory/cinema/brand.rc
+index aafdefe..45387ed 100644
+--- a/apps/victory/cinema/brand.rc
++++ b/apps/victory/cinema/brand.rc
+@@ -1,6 +1,6 @@
+ 101 ICON "knight.ico"
+ 1 VERSIONINFO
+- FILEVERSION 4,5,0,1
+- PRODUCTVERSION 4,5,0,1
++ FILEVERSION 4,6,0,1
++ PRODUCTVERSION 4,6,0,1
+  FILEOS 0x40004L
+  FILETYPE 0x1L
+@@ -11,10 +11,10 @@ BEGIN
+   BEGIN
+    VALUE "CompanyName", "Vice Knights\0"
+-   VALUE "FileDescription", "Vice Knights Native 4K Launcher\0"
+-   VALUE "FileVersion", "4.5.0.1\0"
++   VALUE "FileDescription", "Vice Knights Performance Launcher\0"
++   VALUE "FileVersion", "4.6.0.1\0"
+    VALUE "InternalName", "ViceKnights\0"
+    VALUE "OriginalFilename", "ViceKnights.exe\0"
+    VALUE "ProductName", "Vice Knights\0"
+-   VALUE "ProductVersion", "4.5.0.1\0"
++   VALUE "ProductVersion", "4.6.0.1\0"
+    VALUE "Comments", "R4.3A renderer with native DLAA | GPL-3.0-or-later\0"
+   END
+diff --git a/apps/victory/cinema/player.cpp b/apps/victory/cinema/player.cpp
+index 3cf1a3e..062fbe6 100644
+--- a/apps/victory/cinema/player.cpp
++++ b/apps/victory/cinema/player.cpp
+@@ -168,4 +168,16 @@ struct Player {
+         ink->SetColor(ColorF(color,a));dc->DrawLine(Point2F(x,y),Point2F(x2,y2),ink.Get(),stroke);
+     }
++    void selector(float x,float w,const wchar_t* label,const wchar_t* value,bool hover){
++        auto box=RoundedRect(RectF(x,489,x+w,542),9,9);
++        ink->SetColor(ColorF(hover?0x30213f:0x120f21,.94f));
++        dc->FillRoundedRectangle(box,ink.Get());
++        ink->SetColor(ColorF(hover?0x81f7f2:0xffffff,hover?.94f:.27f));
++        dc->DrawRoundedRectangle(box,ink.Get(),1);
++        text(label,x+15,493,w-30,10,0x81f7f2);
++        text(value,x+15,507,w-38,17,0xffffff);
++        float r=x+w-22;
++        line(r-4,510,r+2,516,2,0xff65a8);
++        line(r+2,516,r-4,522,2,0xff65a8);
++    }
+     void button(float x,float w,const wchar_t* s,bool hover,bool primary){
+         auto rect=RoundedRect(RectF(x,552,x+w,606),9,9);
+@@ -234,5 +246,7 @@ struct Player {
+             text(valid?titles[i]:L"Ready to play",40,540,600,37,white);
+             for(int k=0;k<3;k++)line(43+float(k)*43,606,78+float(k)*43,606,3,k==i?pink:white,k==i?1.f:.39f);
+-            text(L"R4.5   /   4K BUILD",192,596,150,13,0xdbdae6);
++            text(L"R4.6   /   NATIVE DLAA",192,596,160,13,0xdbdae6);
++            selector(705,194,L"RESOLUTION    [R]",stage,hover==5);
++            selector(915,196,L"FRAME LIMIT    [F]",detail,hover==6);
+             MEMORYSTATUSEX mem{};
+             mem.dwLength=sizeof(mem);
+@@ -240,5 +254,5 @@ struct Player {
+                 // Advisory only. A city load on this PC exhausted 34 GiB of commit.
+                 const double freeGiB=double(mem.ullAvailPageFile)/1073741824.0;
+-                if(freeGiB<42.0){
++                if(freeGiB<(stage[0]==L'3'?44.0:36.0)){
+                     wchar_t note[96]={};
+                     swprintf_s(note,L"Low memory   /   %.1f GiB commit available",freeGiB);
+diff --git a/apps/victory/src/play.rs b/apps/victory/src/play.rs
+index d3d112e..ad4126d 100644
+--- a/apps/victory/src/play.rs
++++ b/apps/victory/src/play.rs
+@@ -1308,4 +1308,12 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
+     let menu_file = launch_menu(&program, &home);
+     let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
++    #[cfg(feature = "vk-launcher")]
++    let menu = {
++        let mut menu = menu;
++        if let Some(p) = crate::vk_launcher::selected() {
++            p.apply(&mut menu);
++        }
++        menu
++    };
+     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
+     let (planned, _) = settings(o, &menu, Some(Path::new(".")));
+@@ -1320,8 +1328,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
+         s.insert("VICTORY_CACHE_DIR".into(), here.join("cache").to_string_lossy().into_owned());
+     }
+-    if menu_file == program.with_extension("native4k") && s.contains_key("VICTORY_NATIVE_4K_DLAA") {
++    if menu_file == program.with_extension("native4k") &&
++        (s.contains_key("VICTORY_NATIVE_4K_DLAA") || s.contains_key("VICTORY_NATIVE_1440P")) {
+         anyhow::ensure!(
+             s.contains_key("VICTORY_DLSS") && s.get("VICTORY_DLSS_MODE").is_some_and(|v| v == "dlaa"),
+-            "Native 4K needs the local NVIDIA Streamline DLAA files. Check the NVIDIA SDK folder."
++            "Native DLAA needs the local NVIDIA Streamline files. Check the NVIDIA SDK folder."
+         );
+     }
+@@ -1869,4 +1878,23 @@ mod tests {
+     }
+ 
++    #[test]
++    #[cfg(feature = "vk-launcher")]
++    fn native_launcher_resolves_all_six_paced_modes_and_clears_old_overrides() {
++        for four_k in [false, true] {
++            for (fps, interval) in [(60,"16667"),(90,"11111"),(120,"8333")] {
++                let mut menu = parse_menu("VICTORY_MENU_FRAMEGEN=3\nVICTORY_MENU_CONSOLE=series-s\nVICTORY_MENU_DLSS=balanced\nVICTORY_FRAME_INTERVAL_US=50000\nVICTORY_FRAMEGEN=1\nVICTORY_NATIVE_4K_DLAA=1\nVICTORY_RENDER_1080P=1\n");
++                crate::vk_launcher::NativeProfile { four_k, fps }.apply(&mut menu);
++                let (s, small) = settings(&options(), &menu, Some(Path::new("sdk")));
++                assert!(!small && !s.contains_key("VICTORY_FRAMEGEN") && !s.contains_key("VICTORY_RENDER_1080P"));
++                assert_eq!(s["VICTORY_FRAME_INTERVAL_US"],interval);
++                assert_eq!(s["VICTORY_MENU_FRAMEGEN"],"0");
++                assert_eq!(s["VICTORY_DLSS_MODE"],"dlaa");
++                assert_eq!(s.contains_key("VICTORY_NATIVE_1440P"), !four_k);
++                assert_eq!(s.contains_key("VICTORY_NATIVE_4K_DLAA"), four_k);
++                assert_eq!(s["VICTORY_STREAMLINE_PRESENT"], "1");
++            }
++        }
++    }
++
+     #[test]
+     fn menu_selects_native_4k_dlaa_only_for_the_full_series_x_profile() {
+diff --git a/apps/victory/src/vk_launcher.rs b/apps/victory/src/vk_launcher.rs
+index 4343681..72763da 100644
+--- a/apps/victory/src/vk_launcher.rs
++++ b/apps/victory/src/vk_launcher.rs
+@@ -17,4 +17,66 @@ const PRELOAD: i32 = 2;
+ const CLOSE: i32 = 3;
+ const MINIMIZE: i32 = 4;
++const RESOLUTION: i32 = 5;
++const LIMIT: i32 = 6;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct NativeProfile {
++    pub(crate) four_k: bool,
++    pub(crate) fps: u32,
++}
++impl NativeProfile {
++    fn initial() -> Self {
++        Self { four_k: false, fps: 60 }
++    }
++    fn benchmark(value: &str) -> Option<Self> {
++        let (resolution, cap) = value.split_once('@')?;
++        let four_k = match resolution {
++            "1440" => false,
++            "4k" => true,
++            _ => return None,
++        };
++        let fps = match cap {
++            "60" => 60,
++            "90" => 90,
++            "120" => 120,
++            _ => return None,
++        };
++        Some(Self { four_k, fps })
++    }
++    fn cycle(&mut self, control: i32) {
++        match control {
++            RESOLUTION => self.four_k = !self.four_k,
++            LIMIT => self.fps = match self.fps { 60 => 90, 90 => 120, _ => 60 },
++            _ => {}
++        }
++    }
++    pub(crate) fn apply(self, menu: &mut Vec<(String, String)>) {
++        let fps = self.fps.to_string();
++        let fields = [
++            ("VICTORY_MENU_RES", if self.four_k { "4k" } else { "1440" }),
++            ("VICTORY_MENU_FPS", fps.as_str()),
++            ("VICTORY_MENU_CONSOLE", "series-x"),
++            ("VICTORY_MENU_DLSS", "dlaa"),
++            ("VICTORY_MENU_FG_TYPE", "dlss"),
++            ("VICTORY_MENU_FRAMEGEN", "0"),
++            ("VICTORY_MFG_UNLOCKER", ""),
++            ("VICTORY_FORCE_MFG_RTX40", "0"),
++            ("VICTORY_STREAMLINE_PRESENT", "1"),
++            ("VICTORY_FRAME_INTERVAL_DRAWS", "500"),
++        ];
++        menu.retain(|(k, _)| !fields.iter().any(|(key, _)| *key == k)
++            && !matches!(k.as_str(), "VICTORY_NATIVE_4K_DLAA" | "VICTORY_NATIVE_1440P" |
++                "VICTORY_FRAME_INTERVAL_US" | "VICTORY_FRAME_INTERVAL_MS" | "VICTORY_FRAMEGEN" |
++                "VICTORY_FRAMEGEN_X" | "VICTORY_FSR_FRAMEGEN" | "VICTORY_RENDER_1080P" |
++                "VICTORY_PC_FSR" | "VICTORY_DLSS_MODE" | "VICTORY_DLSS"));
++        menu.extend(fields.map(|(k,v)| (k.to_owned(), v.to_owned())));
++    }
++}
++thread_local! {
++    static SELECTED: std::cell::Cell<Option<NativeProfile>> = const { std::cell::Cell::new(None) };
++}
++pub(crate) fn selected() -> Option<NativeProfile> {
++    SELECTED.with(|s| s.get())
++}
+ fn wide(s: &str) -> Vec<u16> {
+     s.encode_utf16().chain([0]).collect()
+@@ -119,4 +181,6 @@ impl Progress {
+ 
+ struct View {
++    profile: NativeProfile,
++    benchmark: bool,
+     progress: Option<Arc<Mutex<Progress>>>,
+     began: Instant,
+@@ -152,4 +216,8 @@ impl View {
+             format!("{}   /   {} UNTRANSLATED", p.stage, p.unsupported)
+         };
++        let (stage, detail) = if self.mode == 0 {
++            (if self.profile.four_k { "3840 × 2160" } else { "2560 × 1440" }.to_string(),
++             format!("{} FPS", self.profile.fps))
++        } else { (stage, p.message) };
+         // SAFETY: the player and both UTF-16 buffers live for the entire synchronous call.
+         self.failed = unsafe {
+@@ -160,5 +228,5 @@ impl View {
+                 self.focus,
+                 wide(&stage).as_ptr(),
+-                wide(&p.message).as_ptr(),
++                wide(&detail).as_ptr(),
+                 a,
+                 b,
+@@ -172,4 +240,6 @@ fn hit(x: i32, y: i32, mode: i32) -> i32 {
+         (1094..=1137, 20..=69) => CLOSE,
+         (1050..=1093, 20..=69) => MINIMIZE,
++        (705..=899, 489..=542) if mode == 0 => RESOLUTION,
++        (915..=1111, 489..=542) if mode == 0 => LIMIT,
+         (915..=1111, 552..=606) if mode == 0 => PLAY,
+         (705..=899, 552..=606) if mode == 0 => PRELOAD,
+@@ -192,4 +262,5 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+             }
+             WM_TIMER => {
++                let mut ready = false;
+                 let done = VIEW.with(|v| {
+                     let mut view = v.borrow_mut();
+@@ -200,4 +271,5 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+                     if IsIconic(hwnd) == 0 {
+                         s.render();
++                        ready = s.benchmark && s.began.elapsed().as_secs() >= 5;
+                     }
+                     s.failed
+@@ -205,6 +277,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+                 if done {
+                     DestroyWindow(hwnd);
++                    return 0;
+                 }
+-                return 0;
++                if !ready { return 0; }
++                PLAY
+             }
+             WM_NCHITTEST => {
+@@ -226,4 +300,5 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+                     s.focus = id;
+                     if msg == WM_LBUTTONDOWN {
++                        s.benchmark = false;
+                         s.pressed = id;
+                     }
+@@ -241,4 +316,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+             WM_KEYDOWN => match wp {
+                 27 => CLOSE,
++                82 if mode == 0 => RESOLUTION,
++                70 if mode == 0 => LIMIT,
+                 9 => {
+                     VIEW.with(|v| {
+@@ -247,5 +324,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+                                 match s.focus {
+                                     PLAY => PRELOAD,
+-                                    PRELOAD => CLOSE,
++                                    PRELOAD => RESOLUTION,
++                                    RESOLUTION => LIMIT,
++                                    LIMIT => CLOSE,
+                                     _ => PLAY,
+                                 }
+@@ -278,5 +357,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+             _ => return DefWindowProcW(hwnd, msg, wp, lp),
+         };
+-        if action == MINIMIZE {
++        if matches!(action, RESOLUTION | LIMIT) && mode == 0 {
++            VIEW.with(|v| {
++                if let Some(s) = v.borrow_mut().as_mut() {
++                    s.benchmark = false;
++                    s.profile.cycle(action);
++                    s.focus = if msg == WM_KEYDOWN && matches!(wp, 82 | 70) { PLAY } else { action };
++                }
++            });
++        } else if action == MINIMIZE {
+             ShowWindow(hwnd, SW_MINIMIZE);
+         } else if action != 0 {
+@@ -284,4 +371,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
+                 if let Some(s) = v.borrow_mut().as_mut() {
+                     s.choice = action;
++                    if mode == 0 && matches!(action, PLAY | PRELOAD) {
++                        SELECTED.with(|x| x.set(Some(s.profile)));
++                    }
+                 }
+             });
+@@ -361,6 +451,18 @@ fn window(progress: Option<Arc<Mutex<Progress>>>, preview: bool) -> io::Result<i
+             ));
+         }
++        // Timed Play is opt-in for diagnostics with isolated data and evidence.
++        // The normal launcher and all preload windows always wait for input.
++        let benchmark = if cfg!(feature = "diagnostics") && mode == 0
++            && ["VICTORY_HOME", "VICTORY_DATA_DIR", "VK_EVIDENCE_DIR"]
++                .iter().all(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
++        {
++            std::env::var("VK_BENCHMARK_PLAY").ok().as_deref().and_then(NativeProfile::benchmark)
++        } else {
++            None
++        };
+         VIEW.with(|v| {
+             *v.borrow_mut() = Some(View {
++                profile: benchmark.unwrap_or_else(NativeProfile::initial),
++                benchmark: benchmark.is_some(),
+                 progress,
+                 began: Instant::now(),
+@@ -398,4 +500,5 @@ fn window(progress: Option<Arc<Mutex<Progress>>>, preview: bool) -> io::Result<i
+ }
+ pub(crate) fn start() -> io::Result<Option<bool>> {
++    SELECTED.with(|x| x.set(None));
+     match window(None, false) {
+         Ok(PLAY) => Ok(Some(false)),
+@@ -560,4 +663,29 @@ mod tests {
+     use super::*;
+     #[test]
++    fn benchmark_accepts_only_supported_profiles() {
++        for invalid in ["", "4k", "4k@0", "1080@60", "4k@120x", "1440@30"] {
++            assert_eq!(NativeProfile::benchmark(invalid), None);
++        }
++        for res in ["1440", "4k"] {
++            for fps in [60, 90, 120] {
++                assert_eq!(NativeProfile::benchmark(&format!("{res}@{fps}")),
++                    Some(NativeProfile { four_k: res == "4k", fps }));
++            }
++        }
++    }
++    #[test]
++    fn selectors_are_inactive_during_preload_and_wrap() {
++        assert_eq!(hit(840, 509, 0), RESOLUTION);
++        assert_eq!(hit(955, 501, 0), LIMIT);
++        assert_eq!(hit(955, 501, 1), 0);
++        assert_eq!(hit(840, 509, 2), 0);
++        let mut p = NativeProfile::initial();
++        for fps in [90,120,60] { p.cycle(LIMIT); assert_eq!(p.fps,fps); }
++        p.cycle(RESOLUTION);
++        assert!(p.four_k);
++        p.cycle(RESOLUTION);
++        assert_eq!(p, NativeProfile::initial());
++    }
++    #[test]
+     fn shader_diagnostics_survive_stage_changes() {
+         let mut p = Progress::default();
