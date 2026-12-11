@@ -1,0 +1,3 @@
+e75c7495704e5cbf994b4943bf73d5ee100bb67bf706532f694c80b9fcd7b1ab  Vice-Knights-R41.patch
+188080c0e0e51505a8d2faf43dad4dbf7b6472782eac1860d8a9630c2c744cdc  Vice-Knights-R42-Dynamic-AS.patch
+3ce76b01d24afe754437dcc4341192e215e391f441e3f58c20fa513364b91484  benchmarks/R42-dynamic.csv

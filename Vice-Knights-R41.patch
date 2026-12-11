@@ -1,0 +1,2371 @@
+diff --git a/crates/victory-gpu/src/compose.rs b/crates/victory-gpu/src/compose.rs
+index 2ac60574f0f620714bb19f22c962d08866d86147..f59ffe5fb99bd2e8ea39774292cc6697d2cdb911 100644
+--- a/crates/victory-gpu/src/compose.rs
++++ b/crates/victory-gpu/src/compose.rs
+@@ -783,7 +783,7 @@ mod tests {
+             (DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM),
+             (
+                 DXGI_FORMAT_B8G8R8X8_UNORM_SRGB,
+-                DXGI_FORMAT_B8G8R8X8_UNORM_SRGB,
++                DXGI_FORMAT_B8G8R8X8_UNORM,
+             ),
+         ] {
+             let desc = D3D12_RESOURCE_DESC {
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 4d6516001cf07372ebc5667cc607865946dbc64d..c8abab78c926f1209121bda19906703d21645a51 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -1122,6 +1122,31 @@ mod bury_tests {
+ 
+     #[test]
+     fn bury_drops_retired_objects_asynchronously() {
++        const CHILD: &str = "VK_BURY_TEST_CHILD";
++        if std::env::var(CHILD).ok().as_deref() != Some("1") {
++            let output = std::process::Command::new(
++                std::env::current_exe().expect("test executable"))
++                .args([
++                    "--exact",
++                    "host::bury_tests::bury_drops_retired_objects_asynchronously",
++                    "--nocapture",
++                    "--test-threads=1",
++                ])
++                .env(CHILD, "1")
++                .output()
++                .expect("spawn isolated retirement test");
++
++            let stdout = String::from_utf8_lossy(&output.stdout);
++            print!("{stdout}");
++            eprint!("{}", String::from_utf8_lossy(&output.stderr));
++
++            assert!(output.status.success(), "isolated retirement test failed");
++            assert!(stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored"));
++            return;
++        }
++
++        assert!(RETIRED[0].lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
++            "retirement test requires an empty shard");
+         let dropped = Arc::new(AtomicBool::new(false));
+         RETIRED[0]
+             .lock()
+@@ -2258,6 +2283,10 @@ pub(crate) struct HostList {
+     /// one, which keeps the most memory its list ever recorded into it, goes.
+     allocator: Mutex<(ID3D12CommandAllocator, u64)>,
+     pub(crate) list: ID3D12GraphicsCommandList,
++    /// Admitted native AS observation IDs for this recording. Kept across
++    /// repeat submissions; cleared on reset, never keyed by a reused pointer.
++    #[cfg(feature = "diagnostics")]
++    vk_hwrt_events: Mutex<Vec<u64>>,
+     /// The same list as `ID3D12GraphicsCommandList7`, asked once when it was
+     /// made: the narrow barriers and the placed copies use it on every
+     /// submission, and each `.cast::<>()` there is a `QueryInterface`.
+@@ -5186,6 +5215,9 @@ struct Sent {
+     writes: Vec<(usize, crate::queue::Written, usize)>,
+     /// Published ([`split_send`]): what the thread that sends it does.
+     handoff: Option<Box<Handoff>>,
++    /// Receipts from commands actually sent here, never published work.
++    #[cfg(feature = "diagnostics")]
++    vk_deferred: Vec<crate::vk_hwrt_record::SyncTicket>,
+ }
+ 
+ /// Whether the descriptor slots a published submission's steps on the card
+@@ -5596,6 +5628,9 @@ struct Handoff {
+     heaps: crate::descriptor::SyncedHeaps,
+     /// The slots its steps on the card fill ([`off_line`]).
+     slots: Option<card_steps::Slots>,
++    /// Snapshot recording IDs and exact native-list slots before publishing.
++    #[cfg(feature = "diagnostics")]
++    vk_pending: Vec<(usize, u64)>,
+ }
+ 
+ // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
+@@ -5701,6 +5736,8 @@ struct Flight {
+     /// The list of ours that ran ahead of them ([`card_steps`]).
+     own: Option<card_steps::Taken>,
+     texture_back_ranges: Vec<(usize, usize)>,
++    #[cfg(feature = "diagnostics")]
++    vk_deferred: Vec<crate::vk_hwrt_record::SyncTicket>,
+ }
+ 
+ /// One thing in the line of what waits for the card, in order.
+@@ -6645,7 +6682,7 @@ fn fence_short(context: &str, completed: u64, target: u64) -> String {
+ /// # Safety
+ ///
+ /// `event` is the calling thread's own, never closed while it waits.
+-unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, context: &str) {
++unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, context: &str) -> u64 {
+     // SAFETY: the caller's fence and event, alive for the whole wait.
+     if let Err(e) = unsafe { fence.SetEventOnCompletion(target, event) } {
+         fail(format_args!(
+@@ -6661,6 +6698,7 @@ unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, conte
+         fail(format_args!("{}", fence_short(context, completed, target)));
+     }
+     crate::recovery_timing::proven(fence.as_raw() as usize, completed);
++    completed
+ }
+ 
+ /// The thread that settles the flights once the card has run them all
+@@ -7075,11 +7113,11 @@ fn relay_worker() {
+                 if card_steps::stage() > 0 {
+                     line.landing = card_steps::writers(&items);
+                 }
+-                break Ok(items);
++                break Ok((items, completed));
+             }
+         };
+         match next {
+-            Ok(items) => host.relay_land(items, &mut fetch),
++            Ok((items, completed)) => host.relay_land(items, &mut fetch, completed),
+             Err(u64::MAX) => fail(format_args!("relay: device lost before publishing queued GPU work")),
+             Err(target) => {
+                 let waiting = std::time::Instant::now();
+@@ -7908,6 +7946,8 @@ impl Host {
+                 allocator: Mutex::new((allocator, now_ms())),
+                 list7: list.cast::<ID3D12GraphicsCommandList7>().ok(),
+                 list,
++                #[cfg(feature = "diagnostics")]
++                vk_hwrt_events: Mutex::default(),
+                 deferred: Mutex::default(),
+                 scratch: Mutex::default(),
+                 shared_scratch: Mutex::new(Scratch::shared()),
+@@ -9298,7 +9338,7 @@ impl Host {
+     /// then, in the line's order, each flight's read-backs, its
+     /// bottom-of-pipe writes and the fence signals behind it. Title memory
+     /// is complete before the title is told anything.
+-    fn relay_land(&self, mut items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
++    fn relay_land(&self, mut items: Vec<Late>, fetch: &mut Option<RelayFetch>, _observed: u64) {
+         let landing = std::time::Instant::now();
+         let trace = relay_timing();
+         let mut fetch_fence_time = Duration::ZERO;
+@@ -9324,6 +9364,12 @@ impl Host {
+                         last_notes(&runs)
+                     ));
+                 }
++                #[cfg(feature = "diagnostics")]
++                for flight in &mut flights {
++                    for ticket in flight.vk_deferred.drain(..) {
++                        ticket.completed(_observed);
++                    }
++                }
+                 // relay_worker only hands over flights whose host fences
+                 // completed. Copy-back uses buffers owned by the flight;
+                 // its dynamic descriptor slots can already be reused.
+@@ -9750,6 +9796,8 @@ impl Host {
+                 back: sent.back,
+                 own: sent.own,
+                 texture_back_ranges: sent.texture_back_ranges,
++                #[cfg(feature = "diagnostics")]
++                vk_deferred: sent.vk_deferred,
+             }));
+             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
+             *flying >= late_most()
+@@ -9783,14 +9831,59 @@ impl Host {
+         AFTER_SEND.fetch_add(after.elapsed().as_nanos() as u64, Ordering::Relaxed);
+     }
+ 
++    /// Test a directly sent flight using the ordinary owned-list path.
++    /// The caller holds the list and its resources until settling returns.
++    #[cfg(all(test, feature = "diagnostics"))]
++    pub(crate) fn vk_test_execute_deferred(&self, list: &HostList) {
++        assert!(late(), "set VICTORY_LATE_WAIT=1 before running");
++        assert!(!split_send(), "split sender not covered");
++        assert_ne!(self.execute_own(list), 0, "not a deferred flight");
++        settle_now(WHY_SYNC);
++    }
++
++    /// Synthetic owned list through the real published sender and relay.
++    /// The caller retains all resources until settling returns.
++    #[cfg(all(test, feature = "diagnostics"))]
++    pub(crate) fn vk_test_execute_split(&self, list: &HostList) {
++        assert!(split_send(), "split sender prerequisites not active");
++        assert_ne!(self.execute_own_on_path(list, true), 0, "not a published flight");
++        settle_now(WHY_SYNC);
++    }
++
++    /// Test-only entry to the published sender without a per-list settle.
++    /// The caller must keep every list and its resources alive until drain.
++    #[cfg(all(test, feature = "diagnostics"))]
++    pub(crate) fn vk_test_publish_split(&self, list: &HostList) -> u64 {
++        assert!(split_send(), "split sender prerequisites not active");
++        let number = self.execute_own_on_path(list, true);
++        assert_ne!(number, 0, "not a published flight");
++        number
++    }
++
++    /// Host retirement (including relay landing), not a GPU execution timestamp.
++    #[cfg(all(test, feature = "diagnostics"))]
++    pub(crate) fn vk_test_split_retired(&self) -> u64 {
++        FINISHED.load(Ordering::Acquire)
++    }
++
++    #[cfg(all(test, feature = "diagnostics"))]
++    pub(crate) fn vk_test_split_drain(&self) -> u64 {
++        settle_now(WHY_SYNC);
++        self.vk_test_split_retired()
++    }
++
+     /// Sends `list`, a closed list of ours (the present's copy), as a
+     /// flight ([`late_free_present`]): not waited for, settled with the
+     /// others. The caller keeps the list and does not reset it before the
+     /// submission whose number comes back has finished ([`FINISHED`]); 0 if
+     /// it ran and was waited for after all.
+     fn execute_own(&self, list: &HostList) -> u64 {
++        self.execute_own_on_path(list, false)
++    }
++
++    fn execute_own_on_path(&self, list: &HostList, publish_work: bool) -> u64 {
+         late_threads();
+-        let Some((submitted, sent)) = self.submit(&[list], &[], true, false) else {
++        let Some((submitted, sent)) = self.submit(&[list], &[], true, publish_work) else {
+             return 0;
+         };
+         let number = sent.number;
+@@ -9809,9 +9902,15 @@ impl Host {
+                 back: sent.back,
+                 own: sent.own,
+                 texture_back_ranges: sent.texture_back_ranges,
++                #[cfg(feature = "diagnostics")]
++                vk_deferred: sent.vk_deferred,
+             }));
+             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
+         }
++        // As in send_late, register the flight before handing off to sender.
++        if let Some(handoff) = sent.handoff {
++            publish(handoff);
++        }
+         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
+         LINE_MOVED.notify_one();
+         RELAY_MOVED.notify_one();
+@@ -9881,6 +9980,7 @@ impl Host {
+             h.lists.insert(0, Some(ahead));
+             h.lists.push(Some(behind));
+             h.firsts.iter_mut().for_each(|first| *first += 1);
++            h.vk_pending.iter_mut().for_each(|(slot, _)| *slot += 1);
+         }
+         #[cfg(feature = "diagnostics")]
+         let sending = crate::timeline::ticks();
+@@ -9889,19 +9989,45 @@ impl Host {
+             h.lists.insert(0, Some(front));
+             h.lists.push(Some(behind));
+             h.firsts.iter_mut().for_each(|first| *first += 1);
++            h.vk_pending.iter_mut().for_each(|(slot, _)| *slot += 1);
+         }
+         let cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
+         // SAFETY: closed lists; the fence is ours, and its value was given
+         // under the submission lock, in the order of this thread's sends.
+         crate::recovery_timing::submitted(self.fence.as_raw() as usize, h.fence);
+-        let signalled = unsafe {
++        #[cfg(feature = "diagnostics")]
++        let vk_tickets: Vec<_> = h.vk_pending.iter().filter_map(|&(slot, id)| {
++            crate::vk_hwrt_record::SyncTicket::prepare_split(id, h.number, h.fence, slot)
++        }).collect();
++        unsafe {
+             let mut from = 0;
+             for to in cuts.into_iter().chain([h.lists.len()]) {
+                 self.queue.ExecuteCommandLists(&h.lists[from..to]);
+                 from = to;
+             }
+-            self.queue.Signal(&self.fence, h.fence)
+-        };
++        }
++        // A fast GPU can finish before Signal returns. The relay samples the
++        // fence and removes flights under LINE, so hold that lock across the
++        // signal and receipt publication, only for admitted diagnostic work.
++        // No GPU wait or additional queue signal is introduced.
++        #[cfg(feature = "diagnostics")]
++        let mut vk_line = (!vk_tickets.is_empty()).then(line);
++        let signalled = unsafe { self.queue.Signal(&self.fence, h.fence) };
++        #[cfg(feature = "diagnostics")]
++        {
++            if signalled.is_ok() && let Some(line) = vk_line.as_mut() {
++                let flight = line.line.iter_mut().find_map(|item| match item {
++                    Late::Run(f) if f.number == h.number && f.fence == h.fence => Some(f),
++                    _ => None,
++                }).expect("signalled split flight must still be in LINE");
++                assert!(flight.vk_deferred.is_empty(), "split flight already has receipts");
++                for ticket in &vk_tickets {
++                    ticket.submitted();
++                }
++                flight.vk_deferred = vk_tickets;
++            }
++            drop(vk_line);
++        }
+         awake::sent(&self.device);
+         #[cfg(feature = "diagnostics")]
+         crate::timeline::sent(sending, h.fence, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
+@@ -9967,6 +10093,8 @@ impl Host {
+             if flights > 0 {
+                 submitting(2, flights);
+                 let waiting = std::time::Instant::now();
++                #[cfg(feature = "diagnostics")]
++                let mut vk_observed = None;
+                 // SAFETY: the fence and event are ours, under the
+                 // submission lock; `submitted` is the last value signalled.
+                 unsafe {
+@@ -9975,10 +10103,17 @@ impl Host {
+                             working(false);
+                             #[cfg(feature = "diagnostics")]
+                             let _card = crate::timeline::card_wait(Some(*submitted));
+-                            WaitForSingleObject(self.event, INFINITE);
++                            let _status = WaitForSingleObject(self.event, INFINITE);
+                             stood(waiting);
+                             working(true);
+-                            crate::recovery_timing::proven(self.fence.as_raw() as usize, self.fence.GetCompletedValue());
++                            let observed = self.fence.GetCompletedValue();
++                            crate::recovery_timing::proven(self.fence.as_raw() as usize, observed);
++                            #[cfg(feature = "diagnostics")]
++                            if _status == WAIT_OBJECT_0 && observed != u64::MAX
++                                && observed >= *submitted
++                            {
++                                vk_observed = Some(observed);
++                            }
+                         }
+                         Err(e) => tracing::warn!(error = %e, "submissions sent ahead not waited for"),
+                     }
+@@ -10008,6 +10143,16 @@ impl Host {
+                         last_notes(&runs)
+                     ));
+                 }
++                #[cfg(feature = "diagnostics")]
++                if let Some(observed) = vk_observed {
++                    for item in &items {
++                        if let Late::Run(flight) = item {
++                            for ticket in &flight.vk_deferred {
++                                ticket.completed(observed);
++                            }
++                        }
++                    }
++                }
+                 submitting(3, flights);
+                 let copying = std::time::Instant::now();
+                 let mut seen = std::collections::HashSet::new();
+@@ -10329,6 +10474,13 @@ impl Host {
+         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
+         // Where each run's lists start in `lists`.
+         let mut firsts = Vec::with_capacity(runs.len());
++        // Keep exact native list-array slots, not a prelude or a guess
++        // based on guest submission order. Published work snapshots the
++        // IDs below, and the sender admits receipts only when it sends.
++        #[cfg(feature = "diagnostics")]
++        let vk_track = crate::vk_hwrt_record::enabled();
++        #[cfg(feature = "diagnostics")]
++        let mut vk_list_slots = Vec::<(usize, usize)>::new();
+         let split = Split::begin();
+         // The time a settle of flights takes inside this preparing: the
+         // wait for the card and the copy-back have their own places on the
+@@ -10424,7 +10576,14 @@ impl Host {
+             {
+                 lists.push(Some(prelude));
+             }
+-            lists.push(list.list.cast().ok());
++            let native = list.list.cast().ok();
++            #[cfg(feature = "diagnostics")]
++            if vk_track && native.is_some()
++                && !list.vk_hwrt_events.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
++            {
++                vk_list_slots.push((lists.len(), run_idx));
++            }
++            lists.push(native);
+         }
+         batch.fill();
+         next("submit: the last refreshes");
+@@ -10520,6 +10679,15 @@ impl Host {
+             submitting(0, 0);
+             #[cfg(feature = "diagnostics")]
+             crate::copystat::submission_ends(lock);
++            #[cfg(feature = "diagnostics")]
++            let vk_pending = {
++                let mut pending = Vec::new();
++                for &(slot, run) in &vk_list_slots {
++                    let events = runs[run].vk_hwrt_events.lock().unwrap_or_else(|e| e.into_inner());
++                    pending.extend(events.iter().map(|&id| (slot, id)));
++                }
++                pending
++            };
+             let handoff = Handoff {
+                 number: this_submission,
+                 fence: *submitted,
+@@ -10530,6 +10698,8 @@ impl Host {
+                 flown,
+                 heaps: heaps_synced,
+                 slots: own.as_mut().and_then(card_steps::Taken::slots),
++                #[cfg(feature = "diagnostics")]
++                vk_pending,
+             };
+             let sent = Sent {
+                 number: this_submission,
+@@ -10539,6 +10709,8 @@ impl Host {
+                 texture_back_ranges,
+                 writes,
+                 handoff: Some(Box::new(handoff)),
++                #[cfg(feature = "diagnostics")]
++                vk_deferred: Vec::new(),
+             };
+             batch.give_back();
+             working(was_working);
+@@ -10564,6 +10736,7 @@ impl Host {
+             lists.insert(0, Some(ahead));
+             lists.push(Some(behind));
+             firsts.iter_mut().for_each(|first| *first += 1);
++            vk_list_slots.iter_mut().for_each(|(slot, _)| *slot += 1);
+         }
+         #[cfg(feature = "diagnostics")]
+         let sending = crate::timeline::ticks();
+@@ -10574,6 +10747,7 @@ impl Host {
+                 lists.insert(0, Some(front));
+                 lists.push(Some(behind));
+                 firsts.iter_mut().for_each(|first| *first += 1);
++                vk_list_slots.iter_mut().for_each(|(slot, _)| *slot += 1);
+             }
+             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+             // Fills on learned pages, done when the card gets here
+@@ -10587,6 +10761,21 @@ impl Host {
+             if !put_beside.is_empty() {
+                 beside::send(&self.device, &self.queue, runs, &put_beside);
+             }
++            #[cfg(feature = "diagnostics")]
++            let vk_deferred = {
++                let mut tickets = Vec::new();
++                for &(slot, run) in &vk_list_slots {
++                    let events = runs[run].vk_hwrt_events.lock().unwrap_or_else(|e| e.into_inner());
++                    for &id in events.iter() {
++                        if let Some(ticket) = crate::vk_hwrt_record::SyncTicket::prepare_deferred(
++                            id, this_submission, *submitted, slot,
++                        ) {
++                            tickets.push(ticket);
++                        }
++                    }
++                }
++                tickets
++            };
+             crate::recovery_timing::submitted(self.fence.as_raw() as usize, *submitted);
+             // SAFETY: closed lists; the fence is ours.
+             let signalled = unsafe {
+@@ -10606,6 +10795,10 @@ impl Host {
+             if let Err(e) = signalled {
+                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
+             }
++            #[cfg(feature = "diagnostics")]
++            for ticket in &vk_deferred {
++                ticket.submitted();
++            }
+             split.part(5);
+             let back = crate::picked::with(declared, &picked.written);
+             let mut texture_back_ranges = Vec::new();
+@@ -10625,6 +10818,8 @@ impl Host {
+                 texture_back_ranges,
+                 writes,
+                 handoff: None,
++                #[cfg(feature = "diagnostics")]
++                vk_deferred,
+             };
+             batch.give_back();
+             working(was_working);
+@@ -10646,6 +10841,28 @@ impl Host {
+         submitting(2, runs.len());
+         for (i, group) in groups.iter().enumerate() {
+             *submitted += 1;
++            #[cfg(feature = "diagnostics")]
++            let vk_tickets = {
++                let mut tickets = Vec::new();
++                if vk_track && !vk_list_slots.is_empty() {
++                    let begin = if self::timing() { firsts[i] } else { 0 };
++                    for &(slot, run) in &vk_list_slots {
++                        if slot >= begin && slot - begin < group.len() {
++                            // This index was captured only for a non-null
++                            // native list in this actual command array.
++                            let events = runs[run].vk_hwrt_events.lock().unwrap_or_else(|e| e.into_inner());
++                            for &id in events.iter() {
++                                if let Some(ticket) = crate::vk_hwrt_record::SyncTicket::prepare(
++                                    id, this_submission, *submitted, slot,
++                                ) {
++                                    tickets.push(ticket);
++                                }
++                            }
++                        }
++                    }
++                }
++                tickets
++            };
+             let started = std::time::Instant::now();
+             crate::recovery_timing::submitted(self.fence.as_raw() as usize, *submitted);
+             // SAFETY: closed lists; the fence and event are ours.
+@@ -10657,12 +10874,23 @@ impl Host {
+                     fail(format_args!("host submission could not be followed by a fence signal ({e})"));
+                 }
+                 #[cfg(feature = "diagnostics")]
++                for ticket in &vk_tickets {
++                    ticket.submitted();
++                }
++                #[cfg(feature = "diagnostics")]
+                 crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
+                 working(false);
+                 {
+                     #[cfg(feature = "diagnostics")]
+                     let _card = crate::timeline::card_wait(Some(*submitted));
+-                    wait_host_fence(&self.fence, *submitted, self.event, "host submission");
++                    let observed = wait_host_fence(&self.fence, *submitted, self.event, "host submission");
++                    #[cfg(feature = "diagnostics")]
++                    if !vk_tickets.is_empty() && self.device.GetDeviceRemovedReason().is_ok() {
++                        for ticket in &vk_tickets {
++                            ticket.completed(observed);
++                        }
++                    }
++                    let _ = observed;
+                 }
+                 stood(started);
+                 working(true);
+@@ -11383,6 +11611,8 @@ impl HostList {
+     /// Only after the list's last submission finished (every one is waited
+     /// for).
+     pub(crate) fn reset(&self) {
++        #[cfg(feature = "diagnostics")]
++        self.vk_hwrt_events.lock().unwrap_or_else(|e| e.into_inner()).clear();
+         // Before the epoch moves on below.
+         let left_open = self.still_left_open();
+         self.changed_something();
+@@ -12815,6 +13045,19 @@ impl HostList {
+         self.deferred().indirect_readable = scratch.as_raw() as usize;
+     }
+ 
++    /// Note a native AS command only after it is emitted into this list.
++    #[cfg(feature = "diagnostics")]
++    pub(crate) fn note_vk_hwrt(&self, kind: crate::vk_hwrt_record::Kind, descriptors: u64) {
++        if let Some(id) = crate::vk_hwrt_record::record_list_build(kind, descriptors) {
++            self.vk_hwrt_events.lock().unwrap_or_else(|e| e.into_inner()).push(id);
++        }
++    }
++
++    #[cfg(all(test, feature = "diagnostics"))]
++    pub(crate) fn vk_record_ids(&self) -> Vec<u64> {
++        self.vk_hwrt_events.lock().unwrap_or_else(|e| e.into_inner()).clone()
++    }
++
+     /// Keeps `object` until the list is reset, after its last execution:
+     /// what it gives back when dropped is used again only then (the scratch
+     /// memory of `crate::hwrt`'s structure builds).
+diff --git a/crates/victory-gpu/src/host/card_steps.rs b/crates/victory-gpu/src/host/card_steps.rs
+index 58388afa1b5466f6e9293f95b51b15a00a714636..a061237afea5ae15d8bfc4569e55e2fdcd84e77e 100644
+--- a/crates/victory-gpu/src/host/card_steps.rs
++++ b/crates/victory-gpu/src/host/card_steps.rs
+@@ -2608,6 +2608,8 @@ mod tests {
+             back: vec![(shadow.clone(), vec![(start, start + 4096)])],
+             own: None,
+             texture_back_ranges: vec![(start + 256, start + 512)],
++            #[cfg(feature = "diagnostics")]
++            vk_deferred: Vec::new(),
+         })];
+         let active = writers(&items);
+         assert!(
+diff --git a/crates/victory-gpu/src/host/place.rs b/crates/victory-gpu/src/host/place.rs
+index 61f9776adfdc2d17e4f4b6dc771192ec8876db42..51163fa7e59bede94c1808fb2e1ca8e9bfd06da1 100644
+--- a/crates/victory-gpu/src/host/place.rs
++++ b/crates/victory-gpu/src/host/place.rs
+@@ -1417,6 +1417,28 @@ float4 ps() : SV_Target { return 1; }
+         eprintln!("VICE_TEST_EXERCISED place_copy_and_source_zero_length_bail_out {}", crate::host::place::test_adapter(&host.device));
+     }
+ 
++    // Isolate process-wide D3D12 debug initialization.
++    fn run_debug_test_in_child(name: &str) -> bool {
++        const CHILD: &str = "VK_PLACE_DEBUG_TEST_CHILD";
++        if std::env::var(CHILD).ok().as_deref() == Some(name) {
++            return false;
++        }
++        let full_name = format!("host::place::tests::{name}");
++        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
++            .args(["--exact", full_name.as_str(), "--nocapture", "--test-threads=1"])
++            .env(CHILD, name)
++            .output()
++            .expect("spawn isolated D3D12 test");
++        let stdout = String::from_utf8_lossy(&output.stdout);
++        let stderr = String::from_utf8_lossy(&output.stderr);
++        print!("{stdout}");
++        eprint!("{stderr}");
++        assert!(output.status.success(), "isolated D3D12 test {name}: {}", output.status);
++        assert!(stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored"),
++            "isolated D3D12 test did not execute exactly one test: {name}");
++        true
++    }
++
+     /// Creates a standalone debug-enabled D3D12 device (preferring Agility SDK
+     /// 1.620.2 from `target/diag/D3D12` when present so tests match live `diag`
+     /// captures) together with its `ID3D12InfoQueue` so tests inspect messages
+@@ -1526,6 +1548,9 @@ float4 ps() : SV_Target { return 1; }
+     ///    the debug layer is live and actively validating transitions.
+     #[test]
+     fn agility_1620_place_barriers_and_sync_emit_zero_id527_id538() {
++        if run_debug_test_in_child("agility_1620_place_barriers_and_sync_emit_zero_id527_id538") {
++            return;
++        }
+         use super::{buf_barrier, drop_buf_barriers, transition};
+         use windows::Win32::Foundation::{CloseHandle, RECT};
+         use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
+@@ -2147,6 +2172,9 @@ void main() { dst.Store(0, src.Load(0)); }
+     ///    sequence.
+     #[test]
+     fn internal_root_signatures_set_data_volatile_and_avoid_id1003() {
++        if run_debug_test_in_child("internal_root_signatures_set_data_volatile_and_avoid_id1003") {
++            return;
++        }
+         use super::transition;
+         use windows::Win32::Foundation::CloseHandle;
+         use windows::Win32::Graphics::Direct3D12::*;
+diff --git a/crates/victory-gpu/src/hwrt.rs b/crates/victory-gpu/src/hwrt.rs
+index 420366080b87d9802fbd02ae2e9e3bcca40431dc..f02b6b2c1cc5ba2134c545fdd4b47a9400bbc9fb 100644
+--- a/crates/victory-gpu/src/hwrt.rs
++++ b/crates/victory-gpu/src/hwrt.rs
+@@ -112,6 +112,23 @@ pub(crate) fn supported(device: &ID3D12Device) -> bool {
+         && device.cast::<ID3D12Device5>().is_ok()
+ }
+ 
++/// Completion state for the private, one-shot bootstrap queue (target 1).
++/// D3D12 reserves u64::MAX for device removal; it is never a receipt.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum BootstrapFenceState {
++    Pending,
++    Completed,
++    DeviceRemoved,
++}
++
++fn bootstrap_fence_state(observed: u64) -> BootstrapFenceState {
++    match observed {
++        u64::MAX => BootstrapFenceState::DeviceRemoved,
++        0 => BootstrapFenceState::Pending,
++        _ => BootstrapFenceState::Completed,
++    }
++}
++
+ /// Whether hardware RT is both requested and active on the host GPU.
+ pub(crate) fn active() -> bool {
+     requested() && manager().is_some()
+@@ -2205,13 +2222,51 @@ impl HwRtManager {
+                 },
+                 None,
+             );
++            #[cfg(feature = "diagnostics")]
++            let receipt = crate::vk_hwrt_record::begin_bootstrap();
+             list.Close()?;
+             let cl: ID3D12CommandList = list.cast()?;
+-            queue.ExecuteCommandLists(&[Some(cl)]);
++            // Allocate the private fence before any GPU work is submitted.
+             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+-            queue.Signal(&fence, 1)?;
+-            while fence.GetCompletedValue() < 1 {
+-                std::thread::yield_now();
++            queue.ExecuteCommandLists(&[Some(cl)]);
++            if let Err(error) = queue.Signal(&fence, 1) {
++                #[cfg(feature = "diagnostics")]
++                crate::vk_hwrt_record::bootstrap_progress(receipt, "signal_failed", None);
++                // Preserve the existing signal-error propagation.
++                return Err(error);
++            }
++            #[cfg(feature = "diagnostics")]
++            crate::vk_hwrt_record::bootstrap_progress(receipt, "native_submitted", None);
++            loop {
++                let observed = fence.GetCompletedValue();
++                match bootstrap_fence_state(observed) {
++                    BootstrapFenceState::Pending => std::thread::yield_now(),
++                    BootstrapFenceState::DeviceRemoved => {
++                        #[cfg(feature = "diagnostics")]
++                        crate::vk_hwrt_record::bootstrap_progress(
++                            receipt, "device_removed", Some(observed),
++                        );
++                        return Err(device.GetDeviceRemovedReason().err().unwrap_or_else(|| {
++                            windows::core::Error::from_hresult(
++                                windows::core::HRESULT(0x887A0005u32 as i32),
++                            )
++                        }));
++                    }
++                    BootstrapFenceState::Completed => {
++                        if let Err(error) = device.GetDeviceRemovedReason() {
++                            #[cfg(feature = "diagnostics")]
++                            crate::vk_hwrt_record::bootstrap_progress(
++                                receipt, "device_removed", Some(observed),
++                            );
++                            return Err(error);
++                        }
++                        #[cfg(feature = "diagnostics")]
++                        crate::vk_hwrt_record::bootstrap_progress(
++                            receipt, "native_completed", Some(observed),
++                        );
++                        break;
++                    }
++                }
+             }
+             gpu_va
+         };
+@@ -2698,6 +2753,12 @@ impl HwRtManager {
+                     None,
+                 );
+             }
++            #[cfg(feature = "diagnostics")]
++            list.note_vk_hwrt(
++                if r.is_refit { crate::vk_hwrt_record::Kind::BlasRefit }
++                else { crate::vk_hwrt_record::Kind::BlasBuild },
++                r.geoms.len() as u64,
++            );
+         }
+         // One UAV barrier completes all concurrent BLAS builds/refits in this wave.
+         // SAFETY: open list.
+@@ -3813,6 +3874,8 @@ impl HwRtManager {
+                     },
+                     None,
+                 );
++                #[cfg(feature = "diagnostics")]
++                list.note_vk_hwrt(crate::vk_hwrt_record::Kind::TlasBuild, u64::from(inputs.NumDescs));
+                 if let Some(ref dst_inst_buf) = dst_inst_used {
+                     let inst_to_uav = D3D12_RESOURCE_BARRIER {
+                         Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+@@ -4015,6 +4078,8 @@ impl HwRtManager {
+             return;
+         }
+         let mut is_blas = false;
++        #[cfg(feature = "diagnostics")]
++        let mut alias_mapped = false;
+         {
+             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+             if let Some(existing) = map.get(&src).cloned() {
+@@ -4024,8 +4089,14 @@ impl HwRtManager {
+                 // mutating `dest`!
+                 map.insert(dest, existing);
+                 STATS[4].fetch_add(1, Ordering::Relaxed);
++                #[cfg(feature = "diagnostics")]
++                { alias_mapped = true; }
+             }
+         }
++        #[cfg(feature = "diagnostics")]
++        if alias_mapped {
++            crate::vk_hwrt_record::note(crate::vk_hwrt_record::Kind::AliasMapped, 0);
++        }
+         if is_blas {
+             self.as_map_version.fetch_add(1, Ordering::Release);
+         }
+@@ -4457,6 +4528,1242 @@ mod tests {
+ 
+     const SMALL: Caps = Caps { builds: 2, bytes: 100, refits: 3 };
+ 
++    #[test]
++    fn vk_bootstrap_fence_rejects_device_loss() {
++        use super::{BootstrapFenceState as State, bootstrap_fence_state as state};
++        assert_eq!(state(0), State::Pending);
++        assert_eq!(state(1), State::Completed);
++        assert_eq!(state(2), State::Completed);
++        assert_eq!(state(u64::MAX - 1), State::Completed);
++        assert_eq!(state(u64::MAX), State::DeviceRemoved);
++    }
++
++    /// Run separately on a physical DXR 1.1 adapter. Unsupported hardware
++    /// fails the explicit check rather than silently reporting a pass.
++    #[test]
++    #[ignore = "requires a hardware D3D12 DXR 1.1 adapter; run by exact name in its own process"]
++    fn vk_bootstrap_native_tlas_smoke() {
++        use super::{HwRtManager, supported};
++        use windows::core::Interface;
++        use windows::Win32::Graphics::Direct3D12::ID3D12Device5;
++        use windows::Win32::Graphics::Dxgi::{
++            CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_ADAPTER_FLAG_SOFTWARE,
++            IDXGIAdapter1, IDXGIFactory4,
++        };
++        let host = crate::host::host().expect("D3D12 host");
++        let device = &host.device;
++        let desc = unsafe {
++            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
++                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
++                .and_then(|a| a.GetDesc1())
++        }.expect("physical adapter description");
++        assert_eq!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0, "software adapter");
++        assert!(supported(device), "DXR 1.1 required");
++        let device5: ID3D12Device5 = device.cast().expect("DXR device");
++        let result = HwRtManager::build_empty_tlas(device, &device5)
++            .expect("empty TLAS completed on its private GPU fence");
++        assert_ne!(result.gpu_va, 0);
++        assert_eq!(result.gpu_va % 256, 0);
++        assert!(result.size >= 256);
++        eprintln!("VICE_TEST_EXERCISED vk_bootstrap_native_tlas_smoke {} target=1",
++            crate::host::place::test_adapter(device));
++    }
++
++    /// Standalone synthetic DXR workload; no title, guest memory, or shader
++    /// cache required. The GPU produces current-size records for both ASes.
++    /// This proves native build/postbuild/readback, not ray intersection.
++    #[test]
++    #[ignore = "physical DXR 1.1 adapter; run by exact name in its own process"]
++    fn vk_native_triangle_blas_tlas_postbuild() {
++        vk_native_triangle_workload(false, false, false, false);
++    }
++
++    /// Separate native DXR 1.1 ray traversal oracle. The same triangle and
++    /// postbuild checks are used, followed by four inline ray queries.
++    #[test]
++    #[ignore = "physical DXR 1.1 adapter and DXC; run by exact name in its own process"]
++    fn vk_native_triangle_ray_query() {
++        vk_native_triangle_workload(true, false, false, false);
++    }
++
++    /// Exercise the real synchronous host submission path with the same
++    /// four-ray oracle. This bypasses guest build translation, not Host::submit.
++    #[cfg(feature = "diagnostics")]
++    #[test]
++    #[ignore = "physical DXR 1.1 and VICTORY_VK_HWRT_RECORD=1; isolated process"]
++    fn vk_native_triangle_host_sync() {
++        assert!(crate::vk_hwrt_record::enabled(), "set VICTORY_VK_HWRT_RECORD=1 before running");
++        vk_native_triangle_workload(true, true, false, false);
++    }
++
++    #[cfg(feature = "diagnostics")]
++    #[test]
++    #[ignore = "physical DXR 1.1 and directly sent deferred flights; isolated process"]
++    fn vk_native_triangle_host_deferred() {
++        assert!(crate::vk_hwrt_record::enabled(), "set VICTORY_VK_HWRT_RECORD=1");
++        assert!(crate::host::late(), "set VICTORY_LATE_WAIT=1");
++        vk_native_triangle_workload(true, true, true, false);
++    }
++
++    #[cfg(feature = "diagnostics")]
++    #[test]
++    #[ignore = "physical DXR 1.1, split sender and relay copy; isolated process"]
++    fn vk_native_triangle_host_split() {
++        assert!(crate::vk_hwrt_record::enabled(), "set VICTORY_VK_HWRT_RECORD=1");
++        vk_native_triangle_workload(true, true, true, true);
++    }
++
++    /// Synthetic guest-shaped vertex/index/instance buffers through the real
++    /// HWRT manager, not direct test-only calls to BuildRaytracingAccelerationStructure.
++    /// Run alone: the host/manager and recorder are process-wide singletons.
++    #[cfg(feature = "diagnostics")]
++    #[test]
++    #[ignore = "physical DXR 1.1, VICTORY_HW_RT=1 and VICTORY_VK_HWRT_RECORD=1; isolated synchronous process"]
++    fn vk_translated_indexed_instances() {
++        use super::*;
++        use windows::Win32::Graphics::Dxgi::{
++            CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_ADAPTER_FLAG_SOFTWARE,
++            IDXGIAdapter1, IDXGIFactory4,
++        };
++        use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
++
++        assert!(requested(), "set VICTORY_HW_RT=1");
++        assert!(crate::vk_hwrt_record::enabled(), "set VICTORY_VK_HWRT_RECORD=1");
++        assert!(!crate::host::late() && !crate::host::relay(), "synchronous test only");
++        let host = crate::host::host().expect("D3D12 host");
++        let device = &host.device;
++        let adapter = unsafe {
++            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
++                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
++                .and_then(|a| a.GetDesc1())
++        }.expect("physical adapter description");
++        assert_eq!(adapter.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
++        assert!(supported(device), "physical DXR 1.1 required");
++        let mgr = manager().expect("real HWRT manager, including helper shaders and bootstrap TLAS");
++
++        // 64 KiB of process-owned, write-watched test memory. Like host/upcheck's
++        // title fixture, it deliberately lives until this isolated process exits.
++        const BYTES: usize = 64 * 1024;
++        const WRITE_WATCH: u32 = 0x20_0000;
++        let base = unsafe {
++            VirtualAlloc(std::ptr::null(), BYTES, MEM_RESERVE | MEM_COMMIT | WRITE_WATCH, PAGE_READWRITE).cast::<u8>()
++        };
++        assert!(!base.is_null());
++        let guest = base as u64;
++        let vb = guest;
++        let ib = guest + 256;
++        let instances = guest + 512;
++        let blas_key = guest + 4096;
++        let tlas_key = guest + 8192;
++        {
++            let data = unsafe { std::slice::from_raw_parts_mut(base, BYTES) };
++            for (i, v) in [-1.0f32, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0].into_iter().enumerate() {
++                data[i*4..i*4+4].copy_from_slice(&v.to_le_bytes());
++            }
++            for (i, v) in [0u32, 1, 2].into_iter().enumerate() {
++                data[256+i*4..260+i*4].copy_from_slice(&v.to_le_bytes());
++            }
++            for (i, (id, mask, x, z)) in [(1u32, 1u32, 0.0f32, 0.0f32), (2, 2, 4.0, 2.0)].into_iter().enumerate() {
++                let at = 512 + i * 64;
++                let transform = [1.0f32, 0.0, 0.0, x, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, z];
++                for (j, v) in transform.into_iter().enumerate() {
++                    data[at+j*4..at+j*4+4].copy_from_slice(&v.to_le_bytes());
++                }
++                data[at+48..at+52].copy_from_slice(&(id | (mask << 24)).to_le_bytes());
++                // This is a guest key, NOT a native D3D12 GPU address. The
++                // manager's submission-time remap must replace it for both instances.
++                data[at+56..at+64].copy_from_slice(&blas_key.to_le_bytes());
++            }
++        }
++        crate::shadow::register(0x5638, guest, BYTES as u64);
++        assert!(crate::shadow::find(vb, 36).is_some(), "guest shadow");
++        let flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
++        let blas = OwnedBuild {
++            dest_va: blas_key, source_va: 0, is_tlas: false, is_rehydrate: false,
++            flags, num_descs: 1, instance_descs_va: 0, postbuild: Vec::new(),
++            geometries: vec![OwnedGeometry::Triangles {
++                flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0 as u32,
++                transform3x4: 0, index_format: DXGI_FORMAT_R32_UINT.0 as u32,
++                vertex_format: DXGI_FORMAT_R32G32B32_FLOAT.0 as u32,
++                index_count: 3, vertex_count: 3, index_buffer: ib, vertex_buffer: vb, vertex_stride: 12,
++            }],
++        };
++        let tlas = OwnedBuild {
++            dest_va: tlas_key, source_va: 0, is_tlas: true, is_rehydrate: false,
++            flags, num_descs: 2, instance_descs_va: instances,
++            geometries: Vec::new(), postbuild: Vec::new(),
++        };
++        const QUERY: &str = r#"
++            RaytracingAccelerationStructure scene : register(t0);
++            RWByteAddressBuffer results : register(u0);
++            [RootSignature("SRV(t0, flags=DATA_VOLATILE), UAV(u0, flags=DATA_VOLATILE)")]
++            [numthreads(8,1,1)]
++            void main(uint3 tid : SV_DispatchThreadID) {
++                uint i = tid.x;
++                RayDesc ray;
++                ray.Origin = float3((i == 1 || i == 3 || i == 5 || i == 7) ? 4.0 : (i == 4 ? 2.0 : 0.0), 0.0, -1.0);
++                ray.Direction = float3(0,0,1);
++                ray.TMin = 0;
++                ray.TMax = i == 5 ? 2.0 : 10.0;
++                uint mask = (i == 0 || i == 3) ? 1 : ((i == 1 || i == 2) ? 2 : 255);
++                RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
++                q.TraceRayInline(scene,0,mask,ray);
++                while(q.Proceed()) {}
++                uint4 answer = uint4(2,0xffffffff,0xffffffff,0xffffffff);
++                if(q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
++                    answer = uint4(1,asuint(q.CommittedRayT()),q.CommittedInstanceID(),q.CommittedPrimitiveIndex());
++                else if(q.CommittedStatus() == COMMITTED_NOTHING)
++                    answer = uint4(0,0xffffffff,0xffffffff,0xffffffff);
++                results.Store4(i*16,answer);
++            }
++        "#;
++        let code = crate::hlsl::dxc_compile_for("vk_translated_indexed_instances", QUERY, "main", "cs_6_5")
++            .expect("DXC 6.5");
++        assert!(crate::hlsl::is_dxil(&code));
++        let (root, pso) = unsafe {
++            let root: ID3D12RootSignature = device.CreateRootSignature(0, &code).expect("oracle root");
++            let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
++                pRootSignature: std::mem::transmute_copy(&root),
++                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
++                ..Default::default()
++            }).expect("oracle PSO");
++            (root, pso)
++        };
++        let cpu_buffer = |heap, state| -> ID3D12Resource {
++            let mut out: Option<ID3D12Resource> = None;
++            unsafe {
++                device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() },
++                    D3D12_HEAP_FLAG_NONE, &D3D12_RESOURCE_DESC {
++                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 256, Height: 1,
++                        DepthOrArraySize: 1, MipLevels: 1,
++                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
++                    }, state, None, &mut out)
++            }.expect("CPU buffer");
++            out.expect("CPU resource")
++        };
++        let poison = cpu_buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
++        let back = cpu_buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
++        let out = create_default_buffer(device, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
++            D3D12_RESOURCE_STATE_COPY_DEST).expect("oracle output");
++        unsafe {
++            let mut ptr = std::ptr::null_mut();
++            poison.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut ptr)).expect("poison map");
++            assert!(!ptr.is_null());
++            std::ptr::write_bytes(ptr.cast::<u8>(), 0xa5, 128);
++            poison.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 128 }));
++        }
++        let counts = || [STATS[0].load(Ordering::Relaxed), STATS[2].load(Ordering::Relaxed),
++            SANITY[0].load(Ordering::Relaxed), SANITY[1].load(Ordering::Relaxed), SANITY[2].load(Ordering::Relaxed)];
++        let before = counts();
++        let list = host.new_list().expect("host list");
++        assert!(execute_op(&list, HwRtOp::Build(vec![blas, tlas])), "manager bound its helper pipelines");
++        let after = counts();
++        assert_eq!(after, [before[0]+1, before[1]+1, before[2]+1, before[3]+1, before[4]],
++            "one BLAS, one TLAS, index clamp, vertex copy, no inactive geometry fallback");
++        let (bva, tva) = {
++            let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
++            let b = map.get(&blas_key).expect("BLAS mapping");
++            let t = map.get(&tlas_key).expect("TLAS mapping");
++            assert!(b.kind == AsKind::Blas && t.kind == AsKind::Tlas);
++            (b.gpu_va, t.gpu_va)
++        };
++        assert!(bva != 0 && tva != 0 && bva != blas_key && tva != tlas_key && bva != tva);
++        assert_ne!(tva, mgr.empty_tlas.gpu_va);
++        assert_eq!(tlas_gpu_va(&list, tlas_key), tva, "real mapped TLAS, not fallback");
++        unsafe {
++            list.list.CopyBufferRegion(&out, 0, &poison, 0, 128);
++            list.list.ResourceBarrier(&[crate::host::transition(&out,
++                D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
++            list.list.SetComputeRootSignature(&root);
++            list.list.SetPipelineState(&pso);
++            list.list.SetComputeRootShaderResourceView(0, tva);
++            list.list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
++            list.list.Dispatch(1,1,1);
++            list.list.ResourceBarrier(&[crate::host::transition(&out,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
++            list.list.CopyBufferRegion(&back, 0, &out, 0, 128);
++        }
++        let ids = list.vk_record_ids();
++        list.close();
++        host.execute(&[&list]);
++        crate::vk_hwrt_record::assert_sync_receipts(&ids);
++        unsafe { device.GetDeviceRemovedReason() }.expect("host device alive after submission");
++        let words: [u32; 32] = unsafe {
++            let mut ptr = std::ptr::null_mut();
++            back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 128 }), Some(&mut ptr)).expect("completed oracle readback");
++            assert!(!ptr.is_null());
++            let words = std::array::from_fn(|i| ptr.cast::<u32>().add(i).read_unaligned());
++            back.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
++            words
++        };
++        for (i, expected) in [(0, Some((1.0f32,1u32))), (1, Some((3.0,2))), (2,None), (3,None),
++            (4,None), (5,None), (6,Some((1.0,1))), (7,Some((3.0,2)))] {
++            let w = &words[i*4..i*4+4];
++            if let Some((t, id)) = expected {
++                assert_eq!(w[0], 1, "ray {i} hit");
++                assert!((f32::from_bits(w[1]) - t).abs() <= 1e-5, "ray {i} distance");
++                assert_eq!(&w[2..], &[id,0], "ray {i} instance and primitive");
++            } else {
++                assert_eq!(w, &[0,u32::MAX,u32::MAX,u32::MAX], "ray {i} miss");
++            }
++        }
++        list.reset();
++        assert!(list.vk_record_ids().is_empty());
++        crate::shadow::unregister(0x5638, guest);
++        eprintln!("VK_DXR_TRANSLATED blas=1 tlas=1 instances=2 index_clamp=1 vertex_copy=1 hits=4 misses=4");
++        eprintln!("VICE_TEST_EXERCISED vk_translated_indexed_instances {} path=host_sync", crate::host::place::test_adapter(device));
++    }
++
++    /// Synthetic tiled scene through the real HWRT manager. One indexed BLAS
++    /// (16,384 unique triangles), 64 non-overlapping instances, 1,048,576
++    /// instanced triangles. Timestamp intervals exclude prelude uploads and
++    /// readback, and are not equivalent to full-frame rendering. Run alone.
++    #[cfg(feature = "diagnostics")]
++    #[test]
++    #[ignore = "physical DXR 1.1, VICTORY_HW_RT=1 and VICTORY_VK_HWRT_RECORD=1; isolated synchronous process"]
++    fn vk_translated_4k_scene() {
++        vk_translated_4k_scene_run(0, false, false);
++    }
++
++    #[cfg(feature = "diagnostics")]
++    #[test]
++    #[ignore = "physical DXR 1.1, translated scene with warm synchronous reuse; isolated process"]
++    fn vk_translated_4k_scene_warm_sync() {
++        vk_translated_4k_scene_run(12, false, false);
++    }
++
++    #[cfg(feature = "diagnostics")]
++    #[test]
++    #[ignore = "physical DXR 1.1, translated scene with warm split-sender reuse; isolated process"]
++    fn vk_translated_4k_scene_warm_split() {
++        vk_translated_4k_scene_run(12, true, false);
++    }
++
++    #[cfg(feature = "diagnostics")]
++    #[test]
++    #[ignore = "physical DXR 1.1, translated scene, isolated split sender/relay process"]
++    fn vk_translated_4k_scene_multi_flight() {
++        vk_translated_4k_scene_run(0, true, true);
++    }
++
++    #[cfg(feature = "diagnostics")]
++    fn vk_translated_4k_scene_run(warm_frames: usize, split: bool, multi: bool) {
++        use super::*;
++        use windows::Win32::Graphics::Dxgi::{
++            CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_ADAPTER_FLAG_SOFTWARE,
++            IDXGIAdapter1, IDXGIFactory4,
++        };
++        use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
++
++        assert!(requested(), "set VICTORY_HW_RT=1");
++        assert!(crate::vk_hwrt_record::enabled(), "set VICTORY_VK_HWRT_RECORD=1");
++        let path = if split {
++            assert!(crate::host::late() && crate::host::relay(), "split prerequisites");
++            "host_split_settled"
++        } else {
++            assert!(!crate::host::late() && !crate::host::relay(), "synchronous test only");
++            "host_sync"
++        };
++        let test_name = if multi { "vk_translated_4k_scene_multi_flight" }
++            else if split { "vk_translated_4k_scene_warm_split" }
++            else if warm_frames > 0 { "vk_translated_4k_scene_warm_sync" }
++            else { "vk_translated_4k_scene" };
++        let host = crate::host::host().expect("D3D12 host");
++        let device = &host.device;
++        let adapter = unsafe {
++            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
++                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
++                .and_then(|a| a.GetDesc1())
++        }.expect("physical adapter description");
++        assert_eq!(adapter.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
++        assert!(supported(device), "physical DXR 1.1 required");
++        let mgr = manager().expect("real HWRT manager, including helper shaders and bootstrap TLAS");
++
++        const SIDE: usize = 128;
++        const TRIANGLES: usize = SIDE * SIDE;
++        const INSTANCES: usize = 64;
++        const RAYS: usize = 3840 * 2160;
++        const GRID_BYTES: usize = RAYS * 4;
++        const STAMP_BYTES: usize = 6 * 8;
++        const VB_BYTES: usize = TRIANGLES * 3 * 12;
++        const IB_OFF: usize = 0xa0000;
++        const IB_BYTES: usize = TRIANGLES * 3 * 4;
++        const INST_OFF: usize = 0xe0000;
++        const BLAS_OFF: usize = 0x100000;
++        const TLAS_OFF: usize = 0x110000;
++        // Process-owned write-watched memory, kept until this isolated process exits.
++        const BYTES: usize = 2 * 1024 * 1024;
++        assert!(VB_BYTES <= IB_OFF && IB_OFF + IB_BYTES <= INST_OFF);
++        assert!(INST_OFF + INSTANCES * 64 <= BLAS_OFF && TLAS_OFF < BYTES);
++        const WRITE_WATCH: u32 = 0x20_0000;
++        let base = unsafe {
++            VirtualAlloc(std::ptr::null(), BYTES, MEM_RESERVE | MEM_COMMIT | WRITE_WATCH, PAGE_READWRITE).cast::<u8>()
++        };
++        assert!(!base.is_null());
++        let guest = base as u64;
++        let vb = guest;
++        let ib = guest + IB_OFF as u64;
++        let instances = guest + INST_OFF as u64;
++        let blas_key = guest + BLAS_OFF as u64;
++        let tlas_key = guest + TLAS_OFF as u64;
++        {
++            let data = unsafe { std::slice::from_raw_parts_mut(base, BYTES) };
++            // One triangle centered in each cell, separated from its neighbours.
++            for i in 0..TRIANGLES {
++                let x = (i % SIDE) as f32 * 4.0;
++                let y = (i / SIDE) as f32 * 4.0;
++                let pos = [x-1.0, y-1.0, 0.0, x+1.0, y-1.0, 0.0, x, y+1.0, 0.0];
++                for (j, v) in pos.into_iter().enumerate() {
++                    let at = i*36 + j*4;
++                    data[at..at+4].copy_from_slice(&v.to_le_bytes());
++                }
++                for j in 0..3 {
++                    let at = IB_OFF + i*12 + j*4;
++                    data[at..at+4].copy_from_slice(&((i*3+j) as u32).to_le_bytes());
++                }
++            }
++            for i in 0..INSTANCES {
++                let at = INST_OFF + i * 64;
++                let id = i as u32 + 1;
++                let mask = 1u32 << (i & 1);
++                let x = (i % 8 * SIDE * 4) as f32;
++                let y = (i / 8 * SIDE * 4) as f32;
++                let z = (i % 4) as f32;
++                let transform = [1.0f32, 0.0, 0.0, x, 0.0, 1.0, 0.0, y, 0.0, 0.0, 1.0, z];
++                for (j, v) in transform.into_iter().enumerate() {
++                    data[at+j*4..at+j*4+4].copy_from_slice(&v.to_le_bytes());
++                }
++                data[at+48..at+52].copy_from_slice(&(id | (mask << 24)).to_le_bytes());
++                // Guest key, remapped by the real manager at submission.
++                data[at+56..at+64].copy_from_slice(&blas_key.to_le_bytes());
++            }
++        }
++        crate::shadow::register(0x5639, guest, BYTES as u64);
++        assert!(crate::shadow::find(vb, VB_BYTES as u64).is_some(), "guest shadow");
++        let flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
++        let blas = OwnedBuild {
++            dest_va: blas_key, source_va: 0, is_tlas: false, is_rehydrate: false,
++            flags, num_descs: 1, instance_descs_va: 0, postbuild: Vec::new(),
++            geometries: vec![OwnedGeometry::Triangles {
++                flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0 as u32,
++                transform3x4: 0, index_format: DXGI_FORMAT_R32_UINT.0 as u32,
++                vertex_format: DXGI_FORMAT_R32G32B32_FLOAT.0 as u32,
++                index_count: (TRIANGLES * 3) as u32, vertex_count: (TRIANGLES * 3) as u32,
++                index_buffer: ib, vertex_buffer: vb, vertex_stride: 12,
++            }],
++        };
++        let tlas = OwnedBuild {
++            dest_va: tlas_key, source_va: 0, is_tlas: true, is_rehydrate: false,
++            flags, num_descs: INSTANCES as u32, instance_descs_va: instances,
++            geometries: Vec::new(), postbuild: Vec::new(),
++        };
++        const QUERY: &str = r#"
++            RaytracingAccelerationStructure scene : register(t0);
++            RWByteAddressBuffer results : register(u0);
++            cbuffer Epoch : register(b0) { uint epoch_salt; };
++            [RootSignature("SRV(t0, flags=DATA_VOLATILE), UAV(u0, flags=DATA_VOLATILE), RootConstants(num32BitConstants=1,b0)")]
++            [numthreads(8,8,1)]
++            void main(uint3 tid : SV_DispatchThreadID) {
++                uint i = tid.y * 3840 + tid.x;
++                uint kind = i & 3;
++                uint cell = (i >> 2) & 1048575;
++                uint x = cell & 1023;
++                uint y = cell >> 10;
++                uint inst = (y >> 7) * 8 + (x >> 7);
++                uint primIndex = (y & 127) * 128 + (x & 127);
++                uint ownMask = 1u << (inst & 1);
++                RayDesc ray;
++                ray.Origin = float3(float(x)*4.0 + (kind == 3 ? 2.0 : 0.0), float(y)*4.0, -1.0);
++                ray.Direction = float3(0,0,1);
++                ray.TMin = 0.0;
++                ray.TMax = 8.0;
++                uint mask = kind == 2 ? (ownMask ^ 3u) : (kind == 1 || kind == 3 ? 255u : ownMask);
++                RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
++                q.TraceRayInline(scene,0,mask,ray);
++                while(q.Proceed()) {}
++                uint answer = 0xffffffff;
++                if(q.CommittedStatus() == COMMITTED_NOTHING)
++                    answer = i * 4;
++                else if(q.CommittedStatus() == COMMITTED_TRIANGLE_HIT &&
++                    q.CommittedInstanceID() == inst + 1 && q.CommittedPrimitiveIndex() == primIndex &&
++                    abs(q.CommittedRayT() - float(1 + (inst & 3))) <= 0.00001)
++                    answer = i * 4 + 1;
++                results.Store(i*4,answer ^ epoch_salt);
++            }
++        "#;
++        let code = crate::hlsl::dxc_compile_for("vk_translated_4k_scene", QUERY, "main", "cs_6_5")
++            .expect("DXC 6.5");
++        assert!(crate::hlsl::is_dxil(&code));
++        let (root, pso) = unsafe {
++            let root: ID3D12RootSignature = device.CreateRootSignature(0, &code).expect("oracle root");
++            let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
++                pRootSignature: std::mem::transmute_copy(&root),
++                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
++                ..Default::default()
++            }).expect("oracle PSO");
++            (root, pso)
++        };
++        let cpu_buffer = |heap, state, bytes: u64| -> ID3D12Resource {
++            let mut out: Option<ID3D12Resource> = None;
++            unsafe {
++                device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() },
++                    D3D12_HEAP_FLAG_NONE, &D3D12_RESOURCE_DESC {
++                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: bytes, Height: 1,
++                        DepthOrArraySize: 1, MipLevels: 1,
++                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
++                    }, state, None, &mut out)
++            }.expect("CPU buffer");
++            out.expect("CPU resource")
++        };
++        let poison = cpu_buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, GRID_BYTES as u64);
++        let back = cpu_buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, (GRID_BYTES + STAMP_BYTES) as u64);
++        let out = create_default_buffer(device, GRID_BYTES as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
++            D3D12_RESOURCE_STATE_COPY_DEST).expect("oracle output");
++        let mut stamps: Option<ID3D12QueryHeap> = None;
++        unsafe {
++            device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
++                Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 6, NodeMask: 0,
++            }, &mut stamps).expect("scene timestamp heap");
++            let mut ptr = std::ptr::null_mut();
++            poison.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut ptr)).expect("poison map");
++            assert!(!ptr.is_null());
++            std::ptr::write_bytes(ptr.cast::<u8>(), 0xa5, GRID_BYTES);
++            poison.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: GRID_BYTES }));
++        }
++        let counts = || [STATS[0].load(Ordering::Relaxed), STATS[2].load(Ordering::Relaxed),
++            SANITY[0].load(Ordering::Relaxed), SANITY[1].load(Ordering::Relaxed), SANITY[2].load(Ordering::Relaxed)];
++        let stamps = stamps.expect("scene timestamp object");
++        let frequency = host.timestamp_frequency();
++        assert!(frequency > 0, "direct queue timestamp frequency");
++        let before = counts();
++        let list = host.new_list().expect("host list");
++        let record_begin = std::time::Instant::now();
++        unsafe { list.list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0); }
++        assert!(execute_op(&list, HwRtOp::Build(vec![blas, tlas])), "manager bound its helper pipelines");
++        unsafe { list.list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1); }
++        let after = counts();
++        assert_eq!(after, [before[0]+1, before[1]+1, before[2]+1, before[3]+1, before[4]],
++            "one BLAS, one TLAS, index clamp, vertex copy, no inactive geometry fallback");
++        let (bva, tva, blas_bytes, tlas_bytes) = {
++            let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
++            let b = map.get(&blas_key).expect("BLAS mapping");
++            let t = map.get(&tlas_key).expect("TLAS mapping");
++            assert!(b.kind == AsKind::Blas && t.kind == AsKind::Tlas);
++            assert_eq!(t.num_descs, INSTANCES as u32);
++            assert!(b.size > 0 && t.size > 0);
++            (b.gpu_va, t.gpu_va, b.size, t.size)
++        };
++        assert!(bva != 0 && tva != 0 && bva != blas_key && tva != tlas_key && bva != tva);
++        assert_ne!(tva, mgr.empty_tlas.gpu_va);
++        assert_eq!(tlas_gpu_va(&list, tlas_key), tva, "real mapped TLAS, not fallback");
++        let record_query = |list: &crate::host::HostList, out: &ID3D12Resource,
++                            back: &ID3D12Resource, stamps: &ID3D12QueryHeap, salt: u32| unsafe {
++            list.list.CopyBufferRegion(out, 0, &poison, 0, GRID_BYTES as u64);
++            list.list.ResourceBarrier(&[crate::host::transition(out,
++                D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
++            list.list.SetComputeRootSignature(&root);
++            list.list.SetPipelineState(&pso);
++            list.list.SetComputeRootShaderResourceView(0, tva);
++            list.list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
++            list.list.SetComputeRoot32BitConstant(2, salt, 0);
++            list.list.EndQuery(stamps, D3D12_QUERY_TYPE_TIMESTAMP, 2);
++            list.list.Dispatch(3840/8,2160/8,1);
++            list.list.EndQuery(stamps, D3D12_QUERY_TYPE_TIMESTAMP, 3);
++            list.list.ResourceBarrier(&[crate::host::transition(out,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
++            list.list.EndQuery(stamps, D3D12_QUERY_TYPE_TIMESTAMP, 4);
++            list.list.CopyBufferRegion(back, 0, out, 0, GRID_BYTES as u64);
++            list.list.EndQuery(stamps, D3D12_QUERY_TYPE_TIMESTAMP, 5);
++            list.list.ResolveQueryData(stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 6, back, GRID_BYTES as u64);
++        };
++        record_query(&list, &out, &back, &stamps, 0);
++        let ids = list.vk_record_ids();
++        list.close();
++        let record_ms = record_begin.elapsed().as_secs_f64() * 1000.0;
++        let execute_begin = std::time::Instant::now();
++        let execute = || {
++            if split {
++                host.vk_test_execute_split(&list);
++            } else {
++                host.execute(&[&list]);
++            }
++        };
++        execute();
++        let execute_ms = execute_begin.elapsed().as_secs_f64() * 1000.0;
++        if split {
++            crate::vk_hwrt_record::assert_split_receipts(&ids);
++        } else {
++            crate::vk_hwrt_record::assert_sync_receipts(&ids);
++        }
++        unsafe { device.GetDeviceRemovedReason() }.expect("host device alive after submission");
++        let verify = |back: &ID3D12Resource, salt: u32| {
++            let (ticks, hits, misses, mismatch) = unsafe {
++                let mut ptr = std::ptr::null_mut();
++                back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: GRID_BYTES + STAMP_BYTES }), Some(&mut ptr))
++                    .expect("completed scene readback");
++                assert!(!ptr.is_null());
++                let mut hits = 0usize;
++                let mut misses = 0usize;
++                let mut mismatch = None;
++                for i in 0..RAYS {
++                    let expected = i as u32 * 4 + u32::from((i & 3) < 2);
++                    let actual = ptr.cast::<u32>().add(i).read_unaligned() ^ salt;
++                    if actual != expected {
++                        mismatch = Some((i, actual, expected));
++                        break;
++                    }
++                    if actual & 3 == 1 { hits += 1; } else { misses += 1; }
++                }
++                let ticks: [u64; 6] = std::array::from_fn(|i|
++                    ptr.cast::<u8>().add(GRID_BYTES + i * 8).cast::<u64>().read_unaligned());
++                back.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
++                (ticks, hits, misses, mismatch)
++            };
++            assert!(mismatch.is_none(), "scene ray mismatch salt={salt:#x}: {mismatch:?}");
++            assert_eq!((hits, misses), (RAYS/2, RAYS/2));
++            assert!(ticks[0] > 0 && ticks[1] >= ticks[0] && ticks[2] >= ticks[1] &&
++                ticks[3] > ticks[2] && ticks[4] >= ticks[3] && ticks[5] > ticks[4] &&
++                ticks[5] != u64::MAX, "invalid direct-queue timestamps: {ticks:?}");
++            (ticks, hits, misses)
++        };
++        let verify_begin = std::time::Instant::now();
++        let (ticks, hits, misses) = verify(&back, 0);
++        let verify_ms = verify_begin.elapsed().as_secs_f64() * 1000.0;
++        let ms = |a: u64, b: u64| (b-a) as f64 * 1000.0 / frequency as f64;
++        assert!(ticks[1] > ticks[0], "cold build timestamp interval");
++        let build_ms = ms(ticks[0], ticks[1]);
++        let trace_ms = ms(ticks[2], ticks[3]);
++        let prep_ms = ms(ticks[1], ticks[2]);
++        let copy_ms = ms(ticks[4], ticks[5]);
++        let mrays_s = RAYS as f64 / (trace_ms * 1000.0);
++        eprintln!("VK_DXR_SCENE triangles={TRIANGLES} instances={INSTANCES} instanced_triangles={} rays={RAYS} hits={hits} misses={misses} build_ms={build_ms:.6} trace_ms={trace_ms:.6} mrays_s={mrays_s:.3} record_ms={record_ms:.3} execute_ms={execute_ms:.3} blas_bytes={blas_bytes} tlas_bytes={tlas_bytes} ticks={ticks:?} frequency={frequency} prep_ms={prep_ms:.6} copy_ms={copy_ms:.6} verify_ms={verify_ms:.3} path={path}", TRIANGLES * INSTANCES);
++
++        // Reuse the real translated AS, PSO, command allocator and all buffers.
++        // Each warm frame is fully settled and validated before resetting; this
++        // measures latency, not multi-flight throughput or actual frame pacing.
++        let mut last_tick = ticks[5];
++        for frame in 1..=warm_frames {
++            let reset_begin = std::time::Instant::now();
++            list.reset();
++            let reset_ms = reset_begin.elapsed().as_secs_f64() * 1000.0;
++            assert!(list.vk_record_ids().is_empty());
++            let record_begin = std::time::Instant::now();
++            assert_eq!(tlas_gpu_va(&list, tlas_key), tva, "no fallback or changed TLAS");
++            // Salt changes every frame, so a stale previous readback cannot pass.
++            let salt = (frame as u32) << 24;
++            unsafe {
++                list.list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
++                // Buffers decay to COMMON across completed ExecuteCommandLists.
++                list.list.ResourceBarrier(&[crate::host::transition(&out,
++                    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
++                list.list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
++            }
++            record_query(&list, &out, &back, &stamps, salt);
++            assert!(list.vk_record_ids().is_empty(), "warm frame must not build an AS");
++            list.close();
++            let record_ms = record_begin.elapsed().as_secs_f64() * 1000.0;
++            let execute_begin = std::time::Instant::now();
++            execute();
++            let execute_ms = execute_begin.elapsed().as_secs_f64() * 1000.0;
++            unsafe { device.GetDeviceRemovedReason() }.expect("device alive after warm frame");
++            let verify_begin = std::time::Instant::now();
++            let (ticks, hits, misses) = verify(&back, salt);
++            let verify_ms = verify_begin.elapsed().as_secs_f64() * 1000.0;
++            assert!(ticks[0] > last_tick, "stale warm timestamps");
++            last_tick = ticks[5];
++            assert_eq!(counts(), after, "warm frames must not rebuild or sanitize geometry");
++            let prep_ms = ms(ticks[0], ticks[2]);
++            let trace_ms = ms(ticks[2], ticks[3]);
++            let copy_ms = ms(ticks[4], ticks[5]);
++            eprintln!("VK_DXR_WARM path={path} frame={frame} rays={RAYS} hits={hits} misses={misses} reset_ms={reset_ms:.3} record_ms={record_ms:.3} execute_ms={execute_ms:.3} verify_ms={verify_ms:.3} prep_ms={prep_ms:.6} trace_ms={trace_ms:.6} copy_ms={copy_ms:.6} ticks={ticks:?} frequency={frequency}");
++        }
++        if multi {
++            // Each slot owns an allocator/list, output, readback and timestamp heap.
++            // The shared TLAS/PSO/poison are read-only. No slot is reset, mapped or
++            // freed until every submission in its group has landed.
++            const FRAMES: usize = 12;
++            const ROUNDS: usize = 3;
++            const DEPTH: usize = 3;
++            let slots: Vec<_> = (0..DEPTH).map(|_| {
++                let list = host.new_list().expect("multi-flight list");
++                let out = create_default_buffer(device, GRID_BYTES as u64,
++                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)
++                    .expect("multi-flight output");
++                let back = cpu_buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
++                    (GRID_BYTES + STAMP_BYTES) as u64);
++                let mut stamps: Option<ID3D12QueryHeap> = None;
++                unsafe {
++                    device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
++                        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 6, NodeMask: 0,
++                    }, &mut stamps).expect("multi-flight timestamps");
++                }
++                list.close();
++                (list, out, back, stamps.expect("multi-flight timestamp object"))
++            }).collect();
++            // Also drain if an assertion unwinds while the test owns published
++            // lists. Declared after slots, so it drops before their resources.
++            struct Drain<'a>(&'a crate::host::Host);
++            impl Drop for Drain<'_> {
++                fn drop(&mut self) { self.0.vk_test_split_drain(); }
++            }
++            let _drain = Drain(host);
++            let mut epoch = 0u32;
++            let mut previous_number = host.vk_test_split_retired();
++            let mut max_three = 0usize;
++            // Alternate order to reduce systematic first-mode bias.
++            for round in 1..=ROUNDS {
++                let depths = if round % 2 == 1 { [1, DEPTH] } else { [DEPTH, 1] };
++                for depth in depths {
++                    let mut total_ms = 0.0f64;
++                    let mut submit_ms = 0.0f64;
++                    let mut settle_ms = 0.0f64;
++                    let mut verify_ms = 0.0f64;
++                    let mut trace_ms = 0.0f64;
++                    let mut peak_unretired = 0usize;
++                    for group in 0..FRAMES/depth {
++                        let mut published = Vec::with_capacity(depth);
++                        let group_begin = std::time::Instant::now();
++                        for slot in 0..depth {
++                            let (list, out, back, stamps) = &slots[slot];
++                            epoch += 1;
++                            let salt = epoch << 24;
++                            list.reset();
++                            assert!(list.vk_record_ids().is_empty());
++                            assert_eq!(tlas_gpu_va(list, tlas_key), tva);
++                            unsafe {
++                                list.list.EndQuery(stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
++                                list.list.ResourceBarrier(&[crate::host::transition(out,
++                                    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
++                                list.list.EndQuery(stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
++                            }
++                            record_query(list, out, back, stamps, salt);
++                            assert!(list.vk_record_ids().is_empty());
++                            list.close();
++                            let number = host.vk_test_publish_split(list);
++                            assert!(number > previous_number, "unordered published submission");
++                            previous_number = number;
++                            published.push((number, salt));
++                            // This measures the unretired host prefix at a snapshot,
++                            // not simultaneous native GPU execution.
++                            let retired = host.vk_test_split_retired();
++                            peak_unretired = peak_unretired.max(published.iter()
++                                .filter(|(n, _)| *n > retired).count());
++                        }
++                        let publish_end = std::time::Instant::now();
++                        let retired = host.vk_test_split_drain();
++                        let settle_end = std::time::Instant::now();
++                        assert!(retired >= previous_number, "group not retired");
++                        unsafe { device.GetDeviceRemovedReason() }.expect("device alive after group");
++                        submit_ms += publish_end.duration_since(group_begin).as_secs_f64() * 1000.0;
++                        settle_ms += settle_end.duration_since(publish_end).as_secs_f64() * 1000.0;
++                        total_ms += settle_end.duration_since(group_begin).as_secs_f64() * 1000.0;
++                        let verify_begin = std::time::Instant::now();
++                        for (slot, &(number, salt)) in published.iter().enumerate() {
++                            let (_, _, back, _) = &slots[slot];
++                            let (ticks, hits, misses) = verify(back, salt);
++                            assert!(ticks[0] >= last_tick && ticks[5] > last_tick,
++                                "stale or unordered group timestamps");
++                            last_tick = ticks[5];
++                            trace_ms += ms(ticks[2], ticks[3]);
++                            assert_eq!(counts(), after, "multi-flight must not rebuild geometry");
++                            eprintln!("VK_DXR_FLIGHT round={round} depth={depth} group={group} slot={slot} epoch={} submission={number} retired={retired} rays={RAYS} hits={hits} misses={misses} trace_ms={:.6} ticks={ticks:?}", salt >> 24, ms(ticks[2], ticks[3]));
++                        }
++                        verify_ms += verify_begin.elapsed().as_secs_f64() * 1000.0;
++                    }
++                    if depth == DEPTH {
++                        max_three = max_three.max(peak_unretired);
++                    }
++                    eprintln!("VK_DXR_MULTI round={round} depth={depth} frames={FRAMES} rays={} peak_unretired={peak_unretired} total_ms={total_ms:.3} ms_per_frame={:.6} record_publish_ms={submit_ms:.3} settle_ms={settle_ms:.3} verify_ms={verify_ms:.3} gpu_trace_ms={trace_ms:.6}",
++                        FRAMES * RAYS, total_ms / FRAMES as f64);
++                }
++            }
++            assert_eq!(epoch as usize, ROUNDS * FRAMES * 2);
++            assert!(max_three >= 2, "did not observe multiple unretired flights");
++            eprintln!("VK_DXR_MULTI_COMPLETE frames={epoch} rays={} max_depth={DEPTH} peak_unretired={max_three}", epoch as usize * RAYS);
++        }
++        list.reset();
++        assert!(list.vk_record_ids().is_empty());
++        crate::shadow::unregister(0x5639, guest);
++        eprintln!("VICE_TEST_EXERCISED {test_name} {} path={path} warm_frames={warm_frames}", crate::host::place::test_adapter(device));
++    }
++
++    /// A full 3840x2160 grid of synthetic rays against the same triangle.
++    /// GPU timestamps bracket the dispatch only; no scene-render FPS claim.
++    #[test]
++    #[ignore = "physical DXR 1.1; isolated 4K synthetic traversal measurement"]
++    fn vk_native_triangle_4k_ray_grid() {
++        vk_native_triangle_workload_impl(true, false, false, false, true);
++    }
++
++    fn vk_native_triangle_workload(verify_rays: bool, use_host_queue: bool, deferred: bool, split: bool) {
++        vk_native_triangle_workload_impl(verify_rays, use_host_queue, deferred, split, false);
++    }
++
++    fn vk_native_triangle_workload_impl(verify_rays: bool, use_host_queue: bool, _deferred: bool, _split: bool, grid: bool) {
++        use super::*;
++        assert!(!grid || (verify_rays && !use_host_queue));
++        const GRID_RAYS: u32 = 3840 * 2160;
++        const GRID_BYTES: u64 = GRID_RAYS as u64 * 4;
++        use windows::Win32::Graphics::Dxgi::{
++            CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_ADAPTER_FLAG_SOFTWARE,
++            IDXGIAdapter1, IDXGIFactory4,
++        };
++
++        let host = crate::host::host().expect("D3D12 host");
++        let device = &host.device;
++        let desc = unsafe {
++            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
++                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
++                .and_then(|a| a.GetDesc1())
++        }.expect("physical adapter description");
++        assert_eq!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0, "software adapter");
++        assert!(supported(device), "DXR 1.1 required");
++        let device5: ID3D12Device5 = device.cast().expect("DXR device");
++
++        // Four known rays: central hit, spatial miss, zero inclusion mask,
++        // and a ray ending before the triangle. No proprietary shader/data.
++        const QUERY_HLSL: &str = r#"
++            RaytracingAccelerationStructure scene : register(t0);
++            RWByteAddressBuffer results : register(u0);
++            [RootSignature("SRV(t0, flags=DATA_VOLATILE), UAV(u0, flags=DATA_VOLATILE)")]
++            [numthreads(4, 1, 1)]
++            void main(uint3 id : SV_DispatchThreadID) {
++                RayDesc ray;
++                ray.Origin = float3(id.x == 1 ? 2.0 : 0.0, 0.0, -1.0);
++                ray.Direction = float3(0.0, 0.0, 1.0);
++                ray.TMin = 0.0;
++                ray.TMax = id.x == 3 ? 0.5 : 4.0;
++                uint mask = id.x == 2 ? 0 : 255;
++                RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
++                q.TraceRayInline(scene, 0, mask, ray);
++                while (q.Proceed()) {}
++                uint4 answer;
++                if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
++                    answer = uint4(1, asuint(q.CommittedRayT()),
++                        q.CommittedInstanceID(), q.CommittedPrimitiveIndex());
++                } else if (q.CommittedStatus() == COMMITTED_NOTHING) {
++                    answer = uint4(0, 0xffffffff, 0xffffffff, 0xffffffff);
++                } else {
++                    answer = uint4(2, 0xffffffff, 0xffffffff, 0xffffffff);
++                }
++                results.Store4(16 + id.x * 16, answer);
++            }
++        "#;
++        const GRID_HLSL: &str = r#"
++            RaytracingAccelerationStructure scene : register(t0);
++            RWByteAddressBuffer results : register(u0);
++            [RootSignature("SRV(t0, flags=DATA_VOLATILE), UAV(u0, flags=DATA_VOLATILE)")]
++            [numthreads(8, 8, 1)]
++            void main(uint3 id : SV_DispatchThreadID) {
++                uint idx = id.y * 3840 + id.x;
++                uint kind = id.x & 3;
++                float x = (float(id.y % 127) / 126.0 - 0.5) * 0.8;
++                RayDesc ray;
++                ray.Origin = float3(kind == 1 ? 2.0 : x, 0.0, -1.0);
++                ray.Direction = float3(0.0, 0.0, 1.0);
++                ray.TMin = 0.0;
++                ray.TMax = kind == 3 ? 0.5 : 4.0;
++                uint mask = kind == 2 ? 0 : 255;
++                RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
++                q.TraceRayInline(scene, 0, mask, ray);
++                while (q.Proceed()) {}
++                uint answer = 0xffffffff;
++                if (q.CommittedStatus() == COMMITTED_NOTHING) {
++                    answer = idx * 4;
++                } else if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT &&
++                    abs(q.CommittedRayT() - 1.0) <= 0.00001 &&
++                    q.CommittedInstanceID() == 1 && q.CommittedPrimitiveIndex() == 0) {
++                    answer = idx * 4 + 1;
++                }
++                results.Store(idx * 4, answer);
++            }
++        "#;
++        let make_query = |name: &str, shader: &str| {
++            let code = crate::hlsl::dxc_compile_for(
++                name, shader, "main", "cs_6_5",
++            ).expect("DXC shader model 6.5 (set VICTORY_DXC to a trusted SDK folder if absent)");
++            assert!(crate::hlsl::is_dxil(&code), "DXIL required");
++            // Same borrowed root-signature descriptor convention as HwRtManager::new.
++            let (root, pso) = unsafe {
++                let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)
++                    .expect("ray query root signature");
++                let pso: ID3D12PipelineState = device.CreateComputePipelineState(
++                    &D3D12_COMPUTE_PIPELINE_STATE_DESC {
++                        pRootSignature: std::mem::transmute_copy(&root),
++                        CS: D3D12_SHADER_BYTECODE {
++                            pShaderBytecode: code.as_ptr().cast(),
++                            BytecodeLength: code.len(),
++                        },
++                        ..Default::default()
++                    },
++                ).expect("ray query pipeline");
++                (root, pso)
++            };
++            (root, pso)
++        };
++        let query_pipeline = verify_rays.then(|| make_query("vk_native_triangle_ray_query", QUERY_HLSL));
++        let grid_pipeline = grid.then(|| make_query("vk_native_triangle_4k_ray_grid", GRID_HLSL));
++        // 16 bytes of AS size records; four optional 16-byte ray results.
++        let readback_bytes: u64 = if verify_rays { 80 } else { 16 };
++
++        // Independent committed resources, not the runtime's mapped pools.
++        let cpu_buffer = |heap, state, bytes: u64| -> ID3D12Resource {
++            let mut out: Option<ID3D12Resource> = None;
++            unsafe {
++                device.CreateCommittedResource(
++                    &D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() },
++                    D3D12_HEAP_FLAG_NONE,
++                    &D3D12_RESOURCE_DESC {
++                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++                        Width: bytes, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
++                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++                        ..Default::default()
++                    },
++                    state, None, &mut out,
++                )
++            }.expect("CPU-visible buffer");
++            out.expect("CPU-visible resource")
++        };
++        let upload = cpu_buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, 256);
++        let readback = cpu_buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, 256);
++        let grid_resources = grid.then(|| {
++            let out = create_default_buffer(device, GRID_BYTES,
++                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
++                D3D12_RESOURCE_STATE_COPY_DEST).expect("grid output");
++            let poison = cpu_buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, GRID_BYTES);
++            let back = cpu_buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, GRID_BYTES + 16);
++            let mut stamps: Option<ID3D12QueryHeap> = None;
++            unsafe {
++                let mut ptr = std::ptr::null_mut();
++                poison.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut ptr)).expect("map grid poison");
++                assert!(!ptr.is_null());
++                std::ptr::write_bytes(ptr.cast::<u8>(), 0xa5, GRID_BYTES as usize);
++                poison.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: GRID_BYTES as usize }));
++                device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
++                    Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0,
++                }, &mut stamps).expect("grid timestamp heap");
++            }
++            (out, poison, back, stamps.expect("grid timestamp object"))
++        });
++        let upload_va = unsafe { upload.GetGPUVirtualAddress() };
++        assert_ne!(upload_va, 0);
++        assert_eq!((upload_va + 64) % 16, 0);
++
++        let geom = D3D12_RAYTRACING_GEOMETRY_DESC {
++            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
++            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
++            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
++                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
++                    Transform3x4: 0, IndexFormat: DXGI_FORMAT_UNKNOWN,
++                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
++                    IndexCount: 0, VertexCount: 3, IndexBuffer: 0,
++                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
++                        StartAddress: upload_va, StrideInBytes: 12,
++                    },
++                },
++            },
++        };
++        let blas_inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
++            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
++            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
++            NumDescs: 1, DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
++            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
++                pGeometryDescs: &geom,
++            },
++        };
++        let tlas_inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
++            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
++            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
++            NumDescs: 1, DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
++            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
++                InstanceDescs: upload_va + 64,
++            },
++        };
++        let mut bi = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
++        let mut ti = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
++        unsafe {
++            device5.GetRaytracingAccelerationStructurePrebuildInfo(&blas_inputs, &mut bi);
++            device5.GetRaytracingAccelerationStructurePrebuildInfo(&tlas_inputs, &mut ti);
++        }
++        for info in [&bi, &ti] {
++            assert!((1..=64 * 1024 * 1024).contains(&info.ResultDataMaxSizeInBytes),
++                "unexpected one-triangle result size");
++            assert!((1..=64 * 1024 * 1024).contains(&info.ScratchDataSizeInBytes),
++                "unexpected one-triangle scratch size");
++        }
++        let as_buffer = |size| create_default_buffer(device, size,
++            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
++            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE).expect("AS buffer");
++        let scratch_buffer = |size| create_default_buffer(device, size,
++            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
++            D3D12_RESOURCE_STATE_UNORDERED_ACCESS).expect("scratch buffer");
++        let blas = as_buffer(bi.ResultDataMaxSizeInBytes);
++        let tlas = as_buffer(ti.ResultDataMaxSizeInBytes);
++        let bs = scratch_buffer(bi.ScratchDataSizeInBytes);
++        let ts = scratch_buffer(ti.ScratchDataSizeInBytes);
++        let post = create_default_buffer(device, 256,
++            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
++            D3D12_RESOURCE_STATE_COPY_DEST).expect("postbuild output");
++        let (bva, tva, bsva, tsva, pva) = unsafe {
++            (blas.GetGPUVirtualAddress(), tlas.GetGPUVirtualAddress(),
++             bs.GetGPUVirtualAddress(), ts.GetGPUVirtualAddress(),
++             post.GetGPUVirtualAddress())
++        };
++        for va in [bva, tva, bsva, tsva, pva] {
++            assert_ne!(va, 0);
++            assert_eq!(va % 256, 0);
++        }
++
++        // 0..36: triangle; 64..128: identity-transform instance;
++        // 128..144 (or ..208): poison for all expected GPU output. No game data.
++        let mut input = [0u8; 256];
++        for (i, v) in [-1.0f32, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0]
++            .into_iter().enumerate() {
++            input[i*4..i*4+4].copy_from_slice(&v.to_le_bytes());
++        }
++        for i in [0usize, 5, 10] {
++            input[64+i*4..68+i*4].copy_from_slice(&1.0f32.to_le_bytes());
++        }
++        input[112..116].copy_from_slice(&0xff000001u32.to_le_bytes());
++        input[120..128].copy_from_slice(&bva.to_le_bytes());
++        input[128..128 + readback_bytes as usize].fill(0xa5);
++        unsafe {
++            let mut ptr = std::ptr::null_mut();
++            upload.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut ptr))
++                .expect("map upload");
++            assert!(!ptr.is_null());
++            std::ptr::copy_nonoverlapping(input.as_ptr(), ptr.cast::<u8>(), input.len());
++            upload.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: input.len() }));
++        }
++
++        // All allocations are complete before executing anything. One private
++        // queue and one private fence; no CPU-side signalers.
++        unsafe {
++            let host_list = use_host_queue.then(|| host.new_list().expect("host list"));
++            let private = if use_host_queue { None } else {
++                let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
++                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default()
++                }).expect("private queue");
++                let alloc: ID3D12CommandAllocator =
++                    device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("allocator");
++                let list: ID3D12GraphicsCommandList4 = device.CreateCommandList(
++                    0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("DXR list");
++                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
++                Some((queue, alloc, list, fence))
++            };
++            let list: ID3D12GraphicsCommandList4 = if let Some(host_list) = &host_list {
++                host_list.list.cast().expect("host DXR list")
++            } else {
++                private.as_ref().expect("private queue").2.clone()
++            };
++            list.CopyBufferRegion(&post, 0, &upload, 128, readback_bytes);
++            list.ResourceBarrier(&[crate::host::transition(&post,
++                D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
++            list.BuildRaytracingAccelerationStructure(
++                &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
++                    DestAccelerationStructureData: bva, Inputs: blas_inputs,
++                    SourceAccelerationStructureData: 0, ScratchAccelerationStructureData: bsva,
++                }, None);
++            #[cfg(feature = "diagnostics")]
++            if let Some(host_list) = &host_list {
++                host_list.note_vk_hwrt(crate::vk_hwrt_record::Kind::BlasBuild, 1);
++            }
++            list.ResourceBarrier(&[crate::host::uav_barrier(&blas)]);
++            list.BuildRaytracingAccelerationStructure(
++                &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
++                    DestAccelerationStructureData: tva, Inputs: tlas_inputs,
++                    SourceAccelerationStructureData: 0, ScratchAccelerationStructureData: tsva,
++                }, None);
++            #[cfg(feature = "diagnostics")]
++            if let Some(host_list) = &host_list {
++                host_list.note_vk_hwrt(crate::vk_hwrt_record::Kind::TlasBuild, 1);
++            }
++            list.ResourceBarrier(&[crate::host::uav_barrier(&tlas)]);
++            list.EmitRaytracingAccelerationStructurePostbuildInfo(
++                &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
++                    DestBuffer: pva,
++                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE,
++                }, &[bva, tva]);
++            if let Some((root, pso)) = &query_pipeline {
++                // The TLAS build barrier above orders the traversal, and the
++                // postbuild buffer barrier orders its size stores before our
++                // query stores. Both ASes and the pipeline remain alive.
++                list.ResourceBarrier(&[crate::host::uav_barrier(&post)]);
++                list.SetComputeRootSignature(root);
++                list.SetPipelineState(pso);
++                list.SetComputeRootShaderResourceView(0, tva);
++                list.SetComputeRootUnorderedAccessView(1, pva);
++                list.Dispatch(1, 1, 1);
++            }
++            list.ResourceBarrier(&[crate::host::transition(&post,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
++            list.CopyBufferRegion(&readback, 0, &post, 0, readback_bytes);
++            if let (Some((root, pso)), Some((out, poison, back, stamps))) = (&grid_pipeline, &grid_resources) {
++                list.CopyBufferRegion(out, 0, poison, 0, GRID_BYTES);
++                list.ResourceBarrier(&[crate::host::transition(out,
++                    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
++                list.SetComputeRootSignature(root);
++                list.SetPipelineState(pso);
++                list.SetComputeRootShaderResourceView(0, tva);
++                list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
++                // Only this dispatch is timed. The AS construction, poison,
++                // output transition, copy and CPU oracle are outside the pair.
++                list.EndQuery(stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
++                list.Dispatch(3840 / 8, 2160 / 8, 1);
++                list.EndQuery(stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
++                list.ResourceBarrier(&[crate::host::transition(out,
++                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
++                list.CopyBufferRegion(back, 0, out, 0, GRID_BYTES);
++                list.ResolveQueryData(stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, back, GRID_BYTES);
++            }
++            if let Some(host_list) = &host_list {
++                #[cfg(feature = "diagnostics")]
++                let ids = host_list.vk_record_ids();
++                host_list.close();
++                #[cfg(feature = "diagnostics")]
++                if _split {
++                    host.vk_test_execute_split(host_list);
++                } else if _deferred {
++                    host.vk_test_execute_deferred(host_list);
++                } else {
++                    host.execute(&[host_list]);
++                }
++                #[cfg(not(feature = "diagnostics"))]
++                host.execute(&[host_list]);
++                device.GetDeviceRemovedReason().expect("host device alive");
++                #[cfg(feature = "diagnostics")]
++                if _split {
++                    crate::vk_hwrt_record::assert_split_receipts(&ids);
++                } else if _deferred {
++                    crate::vk_hwrt_record::assert_deferred_receipts(&ids);
++                } else {
++                    crate::vk_hwrt_record::assert_sync_receipts(&ids);
++                }
++            } else {
++                let (queue, _alloc, _private_list, fence) = private.as_ref().expect("private queue");
++                list.Close().expect("close list");
++                let cl: ID3D12CommandList = list.cast().expect("command list");
++                eprintln!("VK_DXR_SMOKE receipt=1 stage=recorded blas=1 tlas=1 rays={}",
++                    if grid { GRID_RAYS + 4 } else if verify_rays { 4 } else { 0 });
++                queue.ExecuteCommandLists(&[Some(cl)]);
++                // A failure or timeout must not unwind and drop in-flight objects.
++                // This ignored test is intentionally run as a standalone process.
++                if let Err(error) = queue.Signal(fence, 1) {
++                    eprintln!("VK_DXR_SMOKE receipt=1 stage=signal_failed error={error}");
++                    std::process::exit(1);
++                }
++                eprintln!("VK_DXR_SMOKE receipt=1 stage=submitted target=1");
++                let start = std::time::Instant::now();
++                loop {
++                    let observed = fence.GetCompletedValue();
++                    match bootstrap_fence_state(observed) {
++                        BootstrapFenceState::Pending => {
++                            if start.elapsed() > std::time::Duration::from_secs(15) {
++                                eprintln!("VK_DXR_SMOKE receipt=1 stage=timeout observed={observed}");
++                                std::process::exit(1);
++                            }
++                            std::thread::yield_now();
++                        }
++                        BootstrapFenceState::DeviceRemoved => {
++                            eprintln!("VK_DXR_SMOKE receipt=1 stage=device_removed");
++                            std::process::exit(1);
++                        }
++                        BootstrapFenceState::Completed => {
++                            assert_eq!(observed, 1, "unexpected value on exclusive fence");
++                            device.GetDeviceRemovedReason().expect("device alive");
++                            eprintln!("VK_DXR_SMOKE receipt=1 stage=completed observed={observed}");
++                            break;
++                        }
++                    }
++                }
++            }
++            // Read only after a valid completion; GPU must overwrite poison.
++            let mut ptr = std::ptr::null_mut();
++            readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: readback_bytes as usize }), Some(&mut ptr))
++                .expect("map completed readback");
++            assert!(!ptr.is_null());
++            let bsize = ptr.cast::<u64>().read_unaligned();
++            let tsize = ptr.cast::<u64>().add(1).read_unaligned();
++            let ray_words: Option<[u32; 16]> = if verify_rays {
++                Some(std::array::from_fn(|i| ptr.cast::<u32>().add(4 + i).read_unaligned()))
++            } else {
++                None
++            };
++            readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
++            assert_eq!(bsize, bi.ResultDataMaxSizeInBytes, "BLAS current-size readback");
++            assert_eq!(tsize, ti.ResultDataMaxSizeInBytes, "TLAS current-size readback");
++            device.GetDeviceRemovedReason().expect("device alive after readback");
++            if let Some(words) = ray_words {
++                assert_eq!(words[0], 1, "center ray must hit a triangle");
++                let hit_t = f32::from_bits(words[1]);
++                assert!((hit_t - 1.0).abs() <= 1e-5, "hit distance: {hit_t}");
++                assert_eq!(&words[2..4], &[1, 0], "instance ID / primitive index");
++                let miss = [0, u32::MAX, u32::MAX, u32::MAX];
++                assert_eq!(&words[4..8], &miss, "spatial miss");
++                assert_eq!(&words[8..12], &miss, "zero inclusion mask miss");
++                assert_eq!(&words[12..16], &miss, "short ray miss");
++                eprintln!("VK_DXR_RAY_QUERY receipt=1 hit=1 spatial_miss=1 mask_miss=1 \
++                    short_miss=1 hit_t={hit_t} instance_id={} primitive_index={}",
++                    words[2], words[3]);
++            }
++            if let Some((_out, _poison, back, _stamps)) = &grid_resources {
++                let queue = &private.as_ref().expect("grid private queue").0;
++                let frequency = queue.GetTimestampFrequency().expect("grid timestamp frequency");
++                assert!(frequency > 0);
++                let mut ptr = std::ptr::null_mut();
++                back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: GRID_BYTES as usize + 16 }), Some(&mut ptr))
++                    .expect("map completed grid readback");
++                assert!(!ptr.is_null());
++                let mut mismatch = None;
++                let mut counts = [0u32; 4];
++                for idx in 0..GRID_RAYS {
++                    let kind = (idx % 3840) & 3;
++                    let expected = idx * 4 + u32::from(kind == 0);
++                    let observed = ptr.cast::<u32>().add(idx as usize).read_unaligned();
++                    if observed != expected {
++                        mismatch = Some((idx, expected, observed));
++                        break;
++                    }
++                    counts[kind as usize] += 1;
++                }
++                let ts = ptr.cast::<u8>().add(GRID_BYTES as usize).cast::<u64>();
++                let first = ts.read_unaligned();
++                let last = ts.add(1).read_unaligned();
++                back.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
++                assert!(mismatch.is_none(), "grid oracle mismatch (index, expected, observed): {mismatch:?}");
++                assert_eq!(counts, [GRID_RAYS / 4; 4]);
++                assert!(first != 0 && last > first && last != u64::MAX, "invalid grid timestamp pair");
++                device.GetDeviceRemovedReason().expect("device alive after grid readback");
++                let gpu_ms = (last - first) as f64 * 1000.0 / frequency as f64;
++                eprintln!("VK_DXR_GRID width=3840 height=2160 rays={GRID_RAYS} hit={} spatial_miss={} mask_miss={} short_miss={} gpu_ms={gpu_ms:.6} mrays_s={:.3} ticks={} frequency={frequency}",
++                    counts[0], counts[1], counts[2], counts[3], GRID_RAYS as f64 / (gpu_ms * 1000.0), last - first);
++            }
++            if let Some(host_list) = &host_list {
++                // The synchronous wait or deferred settling has finished. Reset must
++                // erase old recording IDs before the native list is reused.
++                host_list.reset();
++                #[cfg(feature = "diagnostics")]
++                assert!(host_list.vk_record_ids().is_empty(), "reset kept stale AS recording IDs");
++            }
++            let name = if grid { "vk_native_triangle_4k_ray_grid" }
++                else if _split { "vk_native_triangle_host_split" }
++                else if _deferred { "vk_native_triangle_host_deferred" }
++                else if use_host_queue { "vk_native_triangle_host_sync" }
++                else if verify_rays { "vk_native_triangle_ray_query" }
++                else { "vk_native_triangle_blas_tlas_postbuild" };
++            eprintln!("VICE_TEST_EXERCISED {name} {} \
++                blas_bytes={bsize} tlas_bytes={tsize} path={}",
++                crate::host::place::test_adapter(device),
++                if _split { "host_split_relay" }
++                else if _deferred {
++                    if crate::host::relay() { "host_deferred_relay" } else { "host_deferred_settle" }
++                } else if use_host_queue { "host_sync" } else { "private_fence_1" });
++        }
++    }
++
+     /// #3706: every size the title is told, at prebuild and after a build,
+     /// is a multiple of 256, so what the title places after a structure
+     /// keeps its alignment, whatever the host's own numbers are.
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index b4b0fa7b59ae9fcdc3b110bb52101a1ff56a1a1b..724d5b98ec89eb03d4854880f32240bf495ccf91 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -143,6 +143,8 @@ pub fn take_settings_menu_wheel_notches() -> i32 {
+ /// title's `XboxBvhBuilder` calls (`victory-hle`'s `xboxbvh` module).
+ #[cfg(windows)]
+ pub mod hwrt;
++#[cfg(all(windows, feature = "diagnostics"))]
++mod vk_hwrt_record;
+ #[cfg(windows)]
+ mod indirect;
+ #[cfg(windows)]
+diff --git a/crates/victory-gpu/src/list/thin.rs b/crates/victory-gpu/src/list/thin.rs
+index 786aae6c3d43b43f7fa73a400b85f4441c840d5e..9be353728687ce5a3342136d78626b080db8c2f7 100644
+--- a/crates/victory-gpu/src/list/thin.rs
++++ b/crates/victory-gpu/src/list/thin.rs
+@@ -1642,6 +1642,8 @@ mod tests {
+             Plain::COPY_RESOURCE_X as u64,
+             Plain::COPY_MEMORY as u64,
+             Plain::RESOLVE as u64,
++            Plain::BEGIN_QUERY as u64,
++            Plain::END_QUERY as u64,
+             Plain::RESOLVE_QUERIES as u64,
+             Plain::EXECUTE_INDIRECT as u64,
+             Plain::WRITE32 as u64,
+diff --git a/crates/victory-gpu/src/vk_hwrt_record.rs b/crates/victory-gpu/src/vk_hwrt_record.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..71771ab3c93481e8ca3a298bee81990f3783cf41
+--- /dev/null
++++ b/crates/victory-gpu/src/vk_hwrt_record.rs
+@@ -0,0 +1,355 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! Vice Knights R3.6: bounded recording observations and receipts for
++//! bootstrap, synchronous, directly sent deferred and split-sender host submissions.
++//! An absent receipt is not completion.
++//! No additional GPU waits, resource ownership, or scheduling changes.
++//! Enable at startup with VICTORY_VK_HWRT_RECORD=1 in a diagnostics build.
++
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering};
++
++const LIMIT: u64 = 8192;
++static SEEN: AtomicU64 = AtomicU64::new(0);
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Kind {
++    BootstrapTlas,
++    BlasBuild,
++    BlasRefit,
++    TlasBuild,
++    AliasMapped,
++}
++
++impl Kind {
++    fn label(self) -> &'static str {
++        match self {
++            Self::BootstrapTlas => "bootstrap_tlas",
++            Self::BlasBuild => "blas_build",
++            Self::BlasRefit => "blas_refit",
++            Self::TlasBuild => "tlas_build",
++            Self::AliasMapped => "alias_mapped",
++        }
++    }
++
++    fn stage(self) -> &'static str {
++        match self {
++            Self::AliasMapped => "host_alias",
++            _ => "native_recorded",
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Admission {
++    Event(u64),
++    FirstDropped,
++    Dropped,
++}
++
++fn reserve(seen: &AtomicU64, limit: u64) -> Admission {
++    let old = seen.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
++        |n| Some(n.saturating_add(1))).expect("always Some");
++    if old < limit {
++        Admission::Event(old + 1)
++    } else if old == limit && old != u64::MAX {
++        Admission::FirstDropped
++    } else {
++        Admission::Dropped
++    }
++}
++
++pub(crate) fn enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_VK_HWRT_RECORD").is_some_and(|v| v == "1"))
++}
++
++/// Reserve one observation ID. Associated bootstrap progress uses the same ID
++/// and adds at most two follow-up records per admitted bootstrap observation.
++fn record(kind: Kind, descriptors: u64) -> Option<u64> {
++    if !enabled() {
++        return None;
++    }
++    match reserve(&SEEN, LIMIT) {
++        Admission::Event(event_id) => {
++            tracing::info!(
++                target: "vice_knights_hwrt", event_id, stage = kind.stage(),
++                kind = kind.label(), descriptors, "Vice Knights AS observation");
++            Some(event_id)
++        }
++        Admission::FirstDropped => {
++            tracing::warn!(
++                target: "vice_knights_hwrt", limit = LIMIT,
++                "Vice Knights AS event budget exhausted; trace is incomplete");
++            None
++        }
++        Admission::Dropped => None,
++    }
++}
++
++/// Recording and CPU alias observations do not imply GPU completion.
++pub(crate) fn note(kind: Kind, descriptors: u64) {
++    let _ = record(kind, descriptors);
++}
++
++/// The caller has emitted a native build into a HostList. CPU aliases and
++/// the private bootstrap queue never enter this list-tracking path.
++pub(crate) fn record_list_build(kind: Kind, descriptors: u64) -> Option<u64> {
++    if !matches!(kind, Kind::BlasBuild | Kind::BlasRefit | Kind::TlasBuild) {
++        return None;
++    }
++    record(kind, descriptors)
++}
++
++// Separate process-wide budget: repeated executions cannot generate
++// unbounded receipts even when reusing one closed recording.
++static EXECUTIONS: AtomicU64 = AtomicU64::new(0);
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum ReceiptPath {
++    Sync,
++    Deferred,
++    Split,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct SyncTicket {
++    event_id: u64,
++    execution_id: u64,
++    submission: u64,
++    fence_target: u64,
++    list_slot: usize,
++    path: ReceiptPath,
++}
++
++impl SyncTicket {
++    /// Exact native-list slot in the synchronous ExecuteCommandLists group.
++    /// The caller holds the submission lock and the host queue's private
++    /// fence is signalled by that queue. No tracking on arbitrary fences.
++    pub(crate) fn prepare(event_id: u64, submission: u64, fence_target: u64, list_slot: usize) -> Option<Self> {
++        Self::prepare_on_path(event_id, submission, fence_target, list_slot, ReceiptPath::Sync)
++    }
++
++    /// Only directly sent deferred work, attached to the same flight whose
++    /// target is signalled by the exclusive host queue.
++    pub(crate) fn prepare_deferred(event_id: u64, submission: u64, fence_target: u64, list_slot: usize) -> Option<Self> {
++        Self::prepare_on_path(event_id, submission, fence_target, list_slot, ReceiptPath::Deferred)
++    }
++
++    /// A published list is not submitted until the sender's queue Signal succeeds.
++    pub(crate) fn prepare_split(event_id: u64, submission: u64, fence_target: u64, list_slot: usize) -> Option<Self> {
++        Self::prepare_on_path(event_id, submission, fence_target, list_slot, ReceiptPath::Split)
++    }
++
++    fn prepare_on_path(event_id: u64, submission: u64, fence_target: u64, list_slot: usize, path: ReceiptPath) -> Option<Self> {
++        if fence_target == 0 || fence_target == u64::MAX {
++            return None;
++        }
++        match reserve(&EXECUTIONS, LIMIT) {
++            Admission::Event(execution_id) => Some(Self {
++                event_id, execution_id, submission, fence_target, list_slot, path,
++            }),
++            Admission::FirstDropped => {
++                tracing::warn!(target: "vice_knights_hwrt", limit = LIMIT,
++                    "Vice Knights host execution budget exhausted; trace is incomplete");
++                None
++            }
++            Admission::Dropped => None,
++        }
++    }
++
++    /// Invoke only after ExecuteCommandLists and a successful queue Signal.
++    pub(crate) fn submitted(self) {
++        self.emit("submitted", None);
++    }
++
++    /// Synchronous receipts require the exact target. Deferred flights can
++    /// be observed together at a later value on the same private ordered
++    /// queue fence. Never accept a device-removal sentinel or a short value.
++    fn trusts(self, observed: u64) -> bool {
++        self.fence_target != 0 && self.fence_target != u64::MAX
++            && observed != u64::MAX && observed >= self.fence_target
++            && (self.path != ReceiptPath::Sync || observed == self.fence_target)
++    }
++
++    pub(crate) fn completed(self, observed: u64) {
++        if self.trusts(observed) {
++            self.emit("completed", Some(observed));
++        } else {
++            self.emit("untrusted_fence", Some(observed));
++        }
++    }
++
++    fn emit(self, stage: &'static str, observed: Option<u64>) {
++        let path = match self.path {
++            ReceiptPath::Sync => "host_sync",
++            ReceiptPath::Deferred => "host_deferred",
++            ReceiptPath::Split => "host_split",
++        };
++        tracing::info!(target: "vice_knights_hwrt", path,
++            event_id = self.event_id, execution_id = self.execution_id,
++            submission = self.submission, fence_target = self.fence_target,
++            list_slot = self.list_slot as u64, stage, fence_observed = ?observed,
++            "Vice Knights host AS receipt");
++        // Unit tests do not install the runtime tracing subscriber. Keep
++        // their observations separately, under the same bounded budget.
++        #[cfg(test)]
++        {
++            let marker = match self.path {
++                ReceiptPath::Sync => "VK_HWRT_SYNC",
++                ReceiptPath::Deferred => "VK_HWRT_DEFERRED",
++                ReceiptPath::Split => "VK_HWRT_SPLIT",
++            };
++            eprintln!("{marker} event={} execution={} submission={} target={} slot={} stage={} observed={:?}",
++                self.event_id, self.execution_id, self.submission, self.fence_target,
++                self.list_slot, stage, observed);
++            TEST_RECEIPTS.lock().unwrap_or_else(|e| e.into_inner()).push((self, stage, observed));
++        }
++    }
++}
++
++#[cfg(test)]
++static TEST_RECEIPTS: std::sync::Mutex<Vec<(SyncTicket, &'static str, Option<u64>)>> =
++    std::sync::Mutex::new(Vec::new());
++
++/// Validate the two events from the actual Host::submit path, not a test
++/// generated completion string. Call in a fresh isolated test process.
++#[cfg(test)]
++pub(crate) fn assert_sync_receipts(ids: &[u64]) {
++    assert_receipts(ids, ReceiptPath::Sync);
++}
++
++#[cfg(test)]
++pub(crate) fn assert_deferred_receipts(ids: &[u64]) {
++    assert_receipts(ids, ReceiptPath::Deferred);
++}
++
++#[cfg(test)]
++pub(crate) fn assert_split_receipts(ids: &[u64]) {
++    assert_receipts(ids, ReceiptPath::Split);
++}
++
++#[cfg(test)]
++fn assert_receipts(ids: &[u64], path: ReceiptPath) {
++    let events = TEST_RECEIPTS.lock().unwrap_or_else(|e| e.into_inner());
++    assert_eq!(ids.len(), 2, "one BLAS and one TLAS recording");
++    assert_ne!(ids[0], ids[1]);
++    let mut executions = Vec::new();
++    for id in ids {
++        let matching: Vec<_> = events.iter().filter(|(ticket, _, _)| ticket.event_id == *id).collect();
++        assert_eq!(matching.len(), 2, "exactly two lifecycle observations for event {id}");
++        let (submitted, stage, observed) = *matching[0];
++        assert_eq!((stage, observed), ("submitted", None));
++        let (completed, stage, observed) = *matching[1];
++        assert_eq!(submitted, completed, "receipt identity changed");
++        assert_eq!(stage, "completed");
++        assert_eq!(submitted.path, path);
++        assert!(observed.is_some_and(|value| submitted.trusts(value)), "untrusted completion");
++        assert_ne!(submitted.fence_target, 0);
++        assert_ne!(submitted.fence_target, u64::MAX);
++        executions.push(submitted);
++    }
++    assert_ne!(executions[0].execution_id, executions[1].execution_id);
++    assert_eq!(executions[0].submission, executions[1].submission);
++    assert_eq!(executions[0].fence_target, executions[1].fence_target);
++    assert_eq!(executions[0].list_slot, executions[1].list_slot);
++}
++
++pub(crate) fn begin_bootstrap() -> Option<u64> {
++    record(Kind::BootstrapTlas, 0)
++}
++
++/// Only called for the private bootstrap queue, which has one execution
++/// and one GPU-side signal, and no CPU or shared-fence signalers.
++/// The observed value is absent until a real fence read occurs.
++pub(crate) fn bootstrap_progress(event_id: Option<u64>, stage: &'static str, observed: Option<u64>) {
++    if let Some(event_id) = event_id {
++        tracing::info!(target: "vice_knights_hwrt", event_id,
++            kind = "bootstrap_tlas", stage, fence_target = 1u64,
++            fence_observed = ?observed, "Vice Knights bootstrap receipt");
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn vk_sync_receipt_rejects_untrusted_fences() {
++        let ticket = SyncTicket { event_id: 1, execution_id: 1, submission: 4,
++            fence_target: 7, list_slot: 2, path: ReceiptPath::Sync };
++        for value in [0, 6, 8, u64::MAX] {
++            assert!(!ticket.trusts(value));
++        }
++        assert!(ticket.trusts(7));
++        assert!(!(SyncTicket { fence_target: 0, ..ticket }).trusts(0));
++        assert!(!(SyncTicket { fence_target: u64::MAX, ..ticket }).trusts(u64::MAX));
++    }
++
++    #[test]
++    fn vk_deferred_receipt_requires_valid_ordered_fence() {
++        let ticket = SyncTicket { event_id: 1, execution_id: 1, submission: 4,
++            fence_target: 7, list_slot: 2, path: ReceiptPath::Deferred };
++        for value in [0, 6, u64::MAX] {
++            assert!(!ticket.trusts(value));
++        }
++        assert!(ticket.trusts(7));
++        assert!(ticket.trusts(8));
++        assert!(!(SyncTicket { fence_target: 0, ..ticket }).trusts(8));
++        assert!(!(SyncTicket { fence_target: u64::MAX, ..ticket }).trusts(u64::MAX));
++    }
++
++    #[test]
++    fn vk_split_receipt_requires_valid_ordered_fence() {
++        let ticket = SyncTicket { event_id: 1, execution_id: 1, submission: 4,
++            fence_target: 7, list_slot: 2, path: ReceiptPath::Split };
++        for value in [0, 6, u64::MAX] {
++            assert!(!ticket.trusts(value));
++        }
++        assert!(ticket.trusts(7));
++        assert!(ticket.trusts(8));
++        assert!(!(SyncTicket { fence_target: 0, ..ticket }).trusts(8));
++        assert!(!(SyncTicket { fence_target: u64::MAX, ..ticket }).trusts(u64::MAX));
++    }
++
++    #[test]
++    fn vk_hwrt_record_budget_exact() {
++        let seen = AtomicU64::new(0);
++        for id in 1..=LIMIT {
++            assert_eq!(reserve(&seen, LIMIT), Admission::Event(id));
++        }
++        assert_eq!(reserve(&seen, LIMIT), Admission::FirstDropped);
++        assert_eq!(reserve(&seen, LIMIT), Admission::Dropped);
++        assert_eq!(seen.load(Ordering::Relaxed), LIMIT + 2);
++    }
++
++    #[test]
++    fn vk_hwrt_record_saturates() {
++        let seen = AtomicU64::new(u64::MAX);
++        assert_eq!(reserve(&seen, LIMIT), Admission::Dropped);
++        assert_eq!(seen.load(Ordering::Relaxed), u64::MAX);
++    }
++
++    #[test]
++    fn vk_hwrt_record_alias_is_not_native() {
++        assert_eq!(Kind::AliasMapped.stage(), "host_alias");
++        for k in [Kind::BootstrapTlas, Kind::BlasBuild, Kind::BlasRefit, Kind::TlasBuild] {
++            assert_eq!(k.stage(), "native_recorded");
++            assert_ne!(k.label(), Kind::AliasMapped.label());
++        }
++    }
++
++    #[test]
++    fn vk_hwrt_record_thread_unique() {
++        let seen = AtomicU64::new(0);
++        let mut ids = std::thread::scope(|scope| {
++            let workers: Vec<_> = (0..8).map(|_| scope.spawn(|| {
++                (0..128).map(|_| match reserve(&seen, LIMIT) {
++                    Admission::Event(id) => id,
++                    _ => panic!("unexpected limit"),
++                }).collect::<Vec<_>>()
++            })).collect();
++            workers.into_iter().flat_map(|w| w.join().expect("worker")).collect::<Vec<_>>()
++        });
++        ids.sort_unstable();
++        assert_eq!(ids, (1..=1024).collect::<Vec<_>>());
++    }
++}

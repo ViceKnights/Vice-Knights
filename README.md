@@ -1,37 +1,137 @@
-﻿# Vice Knights
+# Vice Knights
 
-Experimental GPU runtime optimization and native DXR research.
+## R4.2 — Native DXR diagnostics and dynamic acceleration structures
+
+**Modified:** 2026-12-11
+**Contribution:** Vice Knights
+**License:** GNU GPL v3 or later, retaining upstream notices and attributions. See `LICENSE`.
+
+This is a source patch and benchmark report, not a standalone engine, executable, or game distribution. It targets a local development baseline of the VIctory/ReVIctory GPU crate. No title files, proprietary game code, game assets, keys, or binaries are included.
+
+## Changes
+
+- Native D3D12 DXR bootstrap, BLAS/TLAS postbuild and translated indexed-instance correctness tests.
+- Diagnostic tracking of native acceleration-structure recording, submission and fence completion on synchronous, deferred and split-sender paths.
+- Fence retirement and device-loss checks; isolated regression fixtures.
+- A 3840 x 2160 synthetic ray-query scene and warm single-flight/triple-flight comparison with independent outputs and timestamp slots.
+- No claim that the multi-flight diagnostic is a production frame scheduler change.
 
 ## R4.1 validation
 
-Hardware: NVIDIA GeForce RTX 4080 SUPER
-Backend: Windows D3D12 / DXR 1.1
+Windows, NVIDIA GeForce RTX 4080 SUPER, D3D12 hardware adapter, 2026-12-11.
 
-- 1,225 regression tests passed
-- Zero regression failures
-- 82 ignored tests
-- 1,048,576 instanced triangles
-- 1,194,393,600 verified warm ray queries
-- Three outstanding GPU submissions demonstrated
-- Optimized single-flight: 4.393 ms
-- Optimized triple-flight: 3.761 ms
-- Synthetic execution time reduction: 14.4%
+- `cargo check --locked --offline -j 2 -p victory-gpu --no-default-features`: passed (7.97 s).
+- Debug multi-flight test: passed, 72 warm dispatches, 597,196,800 checked ray queries.
+- Optimized diagnostic build: passed, opt-level 2, LTO off, 16 codegen units.
+- Optimized multi-flight test: passed, another 72 warm dispatches and 597,196,800 checked ray queries.
+- Default diagnostic regression: 1,225 passed, 0 failed, 82 ignored (78.28 s). The ignored tests require separate opt-in or hardware conditions; the multi-flight test was exercised separately.
 
-These are synthetic subsystem benchmarks, not gameplay FPS.
+Synthetic scene: 16,384 unique triangles, 64 instances, 1,048,576 instanced triangles, 8,294,400 ray queries per warm dispatch (half hits, half misses). Each configuration ran three rounds of 12 dispatches.
 
-## Roadmap
+| Round | Depth 1 (ms/dispatch) | Depth 3 (ms/dispatch) |
+|---|---:|---:|
+| 1 | 4.392692 | 3.655933 |
+| 2 | 4.077483 | 3.858025 |
+| 3 | 4.466708 | 3.760833 |
+| Median of round averages | 4.392692 | 3.760833 |
 
-- Native hardware ray tracing validation
-- GPU-driven acceleration structures
-- Clustered geometry
-- Trinity integration
-- UniMemory integration
-- Native 4K60 performance research
+The optimized comparison reduced measured per-dispatch submission/retirement time by 14.38%. CPU verification is excluded from the timing. Three outstanding host submissions were observed; this is not a claim that three GPU ray kernels ran simultaneously. The debug and optimized runs together checked 1,194,393,600 warm ray queries.
 
-## Upstream
+These are synthetic tests on one adapter, not gameplay FPS or evidence of native 4K60. No production performance claim is made.
 
-This is independent research building on existing
-open-source runtime development, including ReVIctory.
+## R4.2 validation — December 11, 2026
 
-Source publication is pending provenance review.
-No proprietary game files are distributed.
+R4.2 adds a diagnostic comparison of the existing BLAS rebuild/refit paths
+with changing vertices and instance transforms. Both modes rebuild TLAS.
+All four hardware runs passed (debug and optimized, 12 frames per mode).
+The full regression passed: **1,225 passed, 0 failed, 83 ignored**.
+
+| Optimized metric | Rebuild | Refit |
+|---|---:|---:|
+| Mean GPU AS time (ms) | 0.261813 | 0.144752 |
+| Mean GPU traversal time (ms) | 0.365408 | 0.366733 |
+| Median host time (ms) | 5.511750 | 5.480250 |
+| BLAS builds | 12 | 0 |
+| BLAS refits | 0 | 12 |
+| TLAS builds | 12 | 12 |
+| Fallbacks | 0 | 0 |
+
+The measured GPU AS time decreased by 44.71%, while median host time
+decreased by 0.57%. R4.2 verified 398,131,200 warm ray queries, bringing
+the combined R4.1 and R4.2 warm diagnostic count to 1,592,524,800.
+No gameplay FPS or general speedup claim is made.
+
+See [R4.2 benchmark report](benchmarks/R42.md) and
+[per-frame data](benchmarks/R42-dynamic.csv).
+
+## Base and source integrity
+
+Local base commit: `4f246026c805097d56e85a568df0808fa7344e7c` (also in `BASE-COMMIT.txt`).
+
+The cumulative R4.1 patch changes seven existing Rust files and adds one. The supplied base snapshot matched all seven preimage Git blob IDs. The patch applied cleanly to that snapshot, all eight postimage Git blob IDs matched, and reverse-apply preflight succeeded. The Windows hardware results above are from the supplied validation console output, not tests rerun by the reviewer.
+
+R4.1 patch SHA-256: `e75c7495704e5cbf994b4943bf73d5ee100bb67bf706532f694c80b9fcd7b1ab`
+
+R4.2 is an incremental patch on top of R4.1, modifying only
+`crates/victory-gpu/src/hwrt.rs`. Its preimage Git blob matches the R4.1
+postimage exactly. SHA-256: `188080c0e0e51505a8d2faf43dad4dbf7b6472782eac1860d8a9630c2c744cdc`.
+Apply R4.1 first and R4.2 second. See `SHA256SUMS.txt`.
+
+See `PROVENANCE.md` for credits and the unresolved public-baseline mapping. This source contribution should not be described as a verified upstream fork or a ready-to-merge PR.
+
+## Reproduce
+
+Use an authorized checkout of the exact local baseline with the required Rust toolchain and dependencies. Before applying, run:
+
+```powershell
+git apply --check .\Vice-Knights-R41.patch
+git apply .\Vice-Knights-R41.patch
+cargo check --locked --offline -j 2 -p victory-gpu --no-default-features
+```
+
+Use a fresh PowerShell session in the patched checkout for the hardware test:
+
+```powershell
+$env:VICTORY_D3D12_WARP = '0'
+$env:VICTORY_D3D12_DEBUG = '0'
+$env:VICTORY_TEST_DEBUG_LAYER = '0'
+$env:VICTORY_HW_RT = '1'
+$env:VICTORY_VK_HWRT_RECORD = '1'
+$env:VICTORY_LATE_WAIT = '3'
+$env:VICTORY_RELAY = '2'
+$env:VICTORY_RELAY_COPY = '1'
+$env:VICTORY_SUBMIT_SPLIT = '1'
+$env:VICTORY_SEND_OWN = '1'
+$env:CARGO_PROFILE_DIAG_LTO = 'off'
+$env:CARGO_PROFILE_DIAG_CODEGEN_UNITS = '16'
+$env:CARGO_PROFILE_DIAG_OPT_LEVEL = '2'
+$env:CARGO_PROFILE_DIAG_DEBUG = '0'
+cargo test --locked --offline -j 2 --profile diag -p victory-gpu --lib --features diagnostics hwrt::tests::vk_translated_4k_scene_multi_flight -- --exact --ignored --nocapture --test-threads=1
+```
+
+Close that session and use a clean session without experimental `VICTORY_*` settings for the default regression:
+
+```powershell
+cargo test --locked --offline -j 2 -p victory-gpu --lib --features diagnostics -- --test-threads=1 --nocapture
+```
+
+Independent reproduction requires a compatible public baseline or access to the exact authorized local base. This package does not provide that baseline.
+
+For R4.2 apply the incremental patch after R4.1 and follow the [dynamic test instructions](benchmarks/R42.md).
+
+## Development roadmap
+
+| Milestone | Status |
+|---|---|
+| Native DXR and translated indexed geometry | Validated on RTX 4080 SUPER |
+| R4.1 multi-flight benchmark | Validated |
+| R4.2 dynamic BLAS rebuild/refit and TLAS updates | Validated on RTX 4080 SUPER |
+| GPU-driven acceleration structure scheduling and clustered geometry | Research planned |
+| Trinity and UniMemory integration | Research planned; not included |
+| Native 3840 × 2160 at 60 FPS | Gameplay target; not demonstrated |
+
+See [CHANGELOG.md](CHANGELOG.md) for the milestone history and [PROVENANCE.md](PROVENANCE.md) for the exact limits of this contribution.
+
+## Collaboration
+
+Feedback from [ReVIctory](https://github.com/ReTerryDavis/ReVIctory) and NVIDIA HWRT contributors is welcome, especially on matching the local source baseline to a public revision, validating on additional adapters, and measuring real runtime bottlenecks. This is an independent research contribution, not an official upstream release. No proprietary title files, keys or binaries are included.

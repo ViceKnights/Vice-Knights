@@ -1,0 +1,256 @@
+diff --git a/crates/victory-gpu/src/hwrt.rs b/crates/victory-gpu/src/hwrt.rs
+index f02b6b2c1cc5ba2134c545fdd4b47a9400bbc9fb..97ae81513d504ccda4d66fe335bd38414d5cb1a3 100644
+--- a/crates/victory-gpu/src/hwrt.rs
++++ b/crates/victory-gpu/src/hwrt.rs
+@@ -4823,32 +4823,41 @@ mod tests {
+     #[test]
+     #[ignore = "physical DXR 1.1, VICTORY_HW_RT=1 and VICTORY_VK_HWRT_RECORD=1; isolated synchronous process"]
+     fn vk_translated_4k_scene() {
+-        vk_translated_4k_scene_run(0, false, false);
++        vk_translated_4k_scene_run(0, false, false, false);
+     }
+ 
+     #[cfg(feature = "diagnostics")]
+     #[test]
+     #[ignore = "physical DXR 1.1, translated scene with warm synchronous reuse; isolated process"]
+     fn vk_translated_4k_scene_warm_sync() {
+-        vk_translated_4k_scene_run(12, false, false);
++        vk_translated_4k_scene_run(12, false, false, false);
+     }
+ 
+     #[cfg(feature = "diagnostics")]
+     #[test]
+     #[ignore = "physical DXR 1.1, translated scene with warm split-sender reuse; isolated process"]
+     fn vk_translated_4k_scene_warm_split() {
+-        vk_translated_4k_scene_run(12, true, false);
++        vk_translated_4k_scene_run(12, true, false, false);
+     }
+ 
+     #[cfg(feature = "diagnostics")]
+     #[test]
+     #[ignore = "physical DXR 1.1, translated scene, isolated split sender/relay process"]
+     fn vk_translated_4k_scene_multi_flight() {
+-        vk_translated_4k_scene_run(0, true, true);
++        vk_translated_4k_scene_run(0, true, true, false);
+     }
+ 
++    /// Changing vertices and instance transforms through the translated manager.
++    /// Run in separate processes with VICTORY_HW_RT_REFIT=0 and =1.
+     #[cfg(feature = "diagnostics")]
+-    fn vk_translated_4k_scene_run(warm_frames: usize, split: bool, multi: bool) {
++    #[test]
++    #[ignore = "physical DXR 1.1; dynamic BLAS rebuild/refit and TLAS rebuild; isolated synchronous process"]
++    fn vk_translated_4k_scene_dynamic() {
++        vk_translated_4k_scene_run(0, false, false, true);
++    }
++
++    #[cfg(feature = "diagnostics")]
++    fn vk_translated_4k_scene_run(warm_frames: usize, split: bool, multi: bool, dynamic: bool) {
+         use super::*;
+         use windows::Win32::Graphics::Dxgi::{
+             CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_ADAPTER_FLAG_SOFTWARE,
+@@ -4865,7 +4874,10 @@ mod tests {
+             assert!(!crate::host::late() && !crate::host::relay(), "synchronous test only");
+             "host_sync"
+         };
+-        let test_name = if multi { "vk_translated_4k_scene_multi_flight" }
++        assert!(!dynamic || (!split && !multi && warm_frames == 0));
++        let refit = dynamic && blas_refit_enabled();
++        let test_name = if dynamic { "vk_translated_4k_scene_dynamic" }
++            else if multi { "vk_translated_4k_scene_multi_flight" }
+             else if split { "vk_translated_4k_scene_warm_split" }
+             else if warm_frames > 0 { "vk_translated_4k_scene_warm_sync" }
+             else { "vk_translated_4k_scene" };
+@@ -4944,7 +4956,8 @@ mod tests {
+         let flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+         let blas = OwnedBuild {
+             dest_va: blas_key, source_va: 0, is_tlas: false, is_rehydrate: false,
+-            flags, num_descs: 1, instance_descs_va: 0, postbuild: Vec::new(),
++            flags: flags | if dynamic { D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32 } else { 0 },
++            num_descs: 1, instance_descs_va: 0, postbuild: Vec::new(),
+             geometries: vec![OwnedGeometry::Triangles {
+                 flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0 as u32,
+                 transform3x4: 0, index_format: DXGI_FORMAT_R32_UINT.0 as u32,
+@@ -4982,17 +4995,25 @@ mod tests {
+                 RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+                 q.TraceRayInline(scene,0,mask,ray);
+                 while(q.Proceed()) {}
++                float expectedT = float(1 + (inst & 3));
++                #ifdef VK_DYNAMIC
++                // Each epoch moves all vertices by epoch/32 and the instance
++                // transforms by epoch/16. Stale geometry or transforms cannot
++                // pass the exact hit-distance check (binary-exact fractions).
++                expectedT += float(epoch_salt >> 24) * (3.0 / 32.0);
++                #endif
+                 uint answer = 0xffffffff;
+                 if(q.CommittedStatus() == COMMITTED_NOTHING)
+                     answer = i * 4;
+                 else if(q.CommittedStatus() == COMMITTED_TRIANGLE_HIT &&
+                     q.CommittedInstanceID() == inst + 1 && q.CommittedPrimitiveIndex() == primIndex &&
+-                    abs(q.CommittedRayT() - float(1 + (inst & 3))) <= 0.00001)
++                    abs(q.CommittedRayT() - expectedT) <= 0.00001)
+                     answer = i * 4 + 1;
+                 results.Store(i*4,answer ^ epoch_salt);
+             }
+         "#;
+-        let code = crate::hlsl::dxc_compile_for("vk_translated_4k_scene", QUERY, "main", "cs_6_5")
++        let query = if dynamic { format!("#define VK_DYNAMIC 1\n{QUERY}") } else { QUERY.to_owned() };
++        let code = crate::hlsl::dxc_compile_for(test_name, &query, "main", "cs_6_5")
+             .expect("DXC 6.5");
+         assert!(crate::hlsl::is_dxil(&code));
+         let (root, pso) = unsafe {
+@@ -5041,7 +5062,7 @@ mod tests {
+         let list = host.new_list().expect("host list");
+         let record_begin = std::time::Instant::now();
+         unsafe { list.list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0); }
+-        assert!(execute_op(&list, HwRtOp::Build(vec![blas, tlas])), "manager bound its helper pipelines");
++        assert!(execute_op(&list, HwRtOp::Build(vec![blas.clone(), tlas.clone()])), "manager bound its helper pipelines");
+         unsafe { list.list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1); }
+         let after = counts();
+         assert_eq!(after, [before[0]+1, before[1]+1, before[2]+1, before[3]+1, before[4]],
+@@ -5059,13 +5080,13 @@ mod tests {
+         assert_ne!(tva, mgr.empty_tlas.gpu_va);
+         assert_eq!(tlas_gpu_va(&list, tlas_key), tva, "real mapped TLAS, not fallback");
+         let record_query = |list: &crate::host::HostList, out: &ID3D12Resource,
+-                            back: &ID3D12Resource, stamps: &ID3D12QueryHeap, salt: u32| unsafe {
++                            back: &ID3D12Resource, stamps: &ID3D12QueryHeap, scene_va: u64, salt: u32| unsafe {
+             list.list.CopyBufferRegion(out, 0, &poison, 0, GRID_BYTES as u64);
+             list.list.ResourceBarrier(&[crate::host::transition(out,
+                 D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+             list.list.SetComputeRootSignature(&root);
+             list.list.SetPipelineState(&pso);
+-            list.list.SetComputeRootShaderResourceView(0, tva);
++            list.list.SetComputeRootShaderResourceView(0, scene_va);
+             list.list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+             list.list.SetComputeRoot32BitConstant(2, salt, 0);
+             list.list.EndQuery(stamps, D3D12_QUERY_TYPE_TIMESTAMP, 2);
+@@ -5078,7 +5099,7 @@ mod tests {
+             list.list.EndQuery(stamps, D3D12_QUERY_TYPE_TIMESTAMP, 5);
+             list.list.ResolveQueryData(stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 6, back, GRID_BYTES as u64);
+         };
+-        record_query(&list, &out, &back, &stamps, 0);
++        record_query(&list, &out, &back, &stamps, tva, 0);
+         let ids = list.vk_record_ids();
+         list.close();
+         let record_ms = record_begin.elapsed().as_secs_f64() * 1000.0;
+@@ -5160,7 +5181,7 @@ mod tests {
+                     D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                 list.list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+             }
+-            record_query(&list, &out, &back, &stamps, salt);
++            record_query(&list, &out, &back, &stamps, tva, salt);
+             assert!(list.vk_record_ids().is_empty(), "warm frame must not build an AS");
+             list.close();
+             let record_ms = record_begin.elapsed().as_secs_f64() * 1000.0;
+@@ -5179,6 +5200,102 @@ mod tests {
+             let copy_ms = ms(ticks[4], ticks[5]);
+             eprintln!("VK_DXR_WARM path={path} frame={frame} rays={RAYS} hits={hits} misses={misses} reset_ms={reset_ms:.3} record_ms={record_ms:.3} execute_ms={execute_ms:.3} verify_ms={verify_ms:.3} prep_ms={prep_ms:.6} trace_ms={trace_ms:.6} copy_ms={copy_ms:.6} ticks={ticks:?} frequency={frequency}");
+         }
++        if dynamic {
++            // Both modes start with ALLOW_UPDATE; only the update request
++            // differs. Keep topology, workload and geometry motion identical.
++            // Every submission settles before rewriting guest memory or resetting
++            // the list; this is intentionally a synchronous correctness test.
++            const FRAMES: usize = 12;
++            let mode = if refit { "refit" } else { "rebuild" };
++            let dynamic_counts = || [STATS[0].load(Ordering::Relaxed),
++                STATS[1].load(Ordering::Relaxed), STATS[2].load(Ordering::Relaxed),
++                STATS[10].load(Ordering::Relaxed), SANITY[0].load(Ordering::Relaxed),
++                SANITY[1].load(Ordering::Relaxed), SANITY[2].load(Ordering::Relaxed)];
++            let initial = dynamic_counts();
++            let mut totals = [0.0f64; 4];
++            let mut samples = Vec::with_capacity(FRAMES);
++            for frame in 1..=FRAMES {
++                list.reset();
++                assert!(list.vk_record_ids().is_empty());
++                let edit_begin = std::time::Instant::now();
++                let vertex_z = frame as f32 / 32.0;
++                let instance_z = frame as f32 / 16.0;
++                {
++                    // The previous submission has retired. Only positions and
++                    // translations change, never index topology or masks.
++                    let data = unsafe { std::slice::from_raw_parts_mut(base, BYTES) };
++                    for vertex in 0..TRIANGLES * 3 {
++                        let at = vertex * 12 + 8;
++                        data[at..at+4].copy_from_slice(&vertex_z.to_le_bytes());
++                    }
++                    for i in 0..INSTANCES {
++                        let at = INST_OFF + i * 64 + 44;
++                        let z = (i % 4) as f32 + instance_z;
++                        data[at..at+4].copy_from_slice(&z.to_le_bytes());
++                    }
++                }
++                let edit_ms = edit_begin.elapsed().as_secs_f64() * 1000.0;
++                let mut next_blas = blas.clone();
++                if refit {
++                    next_blas.source_va = blas_key;
++                    next_blas.flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
++                }
++                let prev = dynamic_counts();
++                let record_begin = std::time::Instant::now();
++                unsafe {
++                    list.list.ResourceBarrier(&[crate::host::transition(&out,
++                        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
++                    list.list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
++                }
++                assert!(execute_op(&list, HwRtOp::Build(vec![next_blas, tlas.clone()])),
++                    "dynamic geometry must use the manager's helper pipelines");
++                unsafe { list.list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1); }
++                let expected = [prev[0]+u64::from(!refit), prev[1]+u64::from(refit),
++                    prev[2]+1, prev[3], prev[4]+1, prev[5]+1, prev[6]];
++                assert_eq!(dynamic_counts(), expected, "wrong build/refit path or inactive geometry at epoch {frame}");
++                // Re-resolve the TLAS: the manager may allocate new AS buffers
++                // when references to the previous versions still exist.
++                let current_tva = tlas_gpu_va(&list, tlas_key);
++                assert_ne!(current_tva, 0);
++                assert_ne!(current_tva, mgr.empty_tlas.gpu_va);
++                let salt = (frame as u32) << 24;
++                record_query(&list, &out, &back, &stamps, current_tva, salt);
++                let ids = list.vk_record_ids();
++                assert_eq!(ids.len(), 2, "dynamic BLAS and TLAS recording receipts");
++                list.close();
++                let record_ms = record_begin.elapsed().as_secs_f64() * 1000.0;
++                let execute_begin = std::time::Instant::now();
++                execute();
++                let execute_ms = execute_begin.elapsed().as_secs_f64() * 1000.0;
++                crate::vk_hwrt_record::assert_sync_receipts(&ids);
++                unsafe { device.GetDeviceRemovedReason() }.expect("device alive after dynamic submission");
++                let verify_begin = std::time::Instant::now();
++                let (ticks, hits, misses) = verify(&back, salt);
++                let verify_ms = verify_begin.elapsed().as_secs_f64() * 1000.0;
++                assert!(ticks[0] > last_tick && ticks[1] > ticks[0], "stale dynamic timestamps");
++                last_tick = ticks[5];
++                assert_eq!(dynamic_counts(), expected);
++                let as_ms = ms(ticks[0], ticks[1]);
++                let trace_ms = ms(ticks[2], ticks[3]);
++                let copy_ms = ms(ticks[4], ticks[5]);
++                let host_ms = record_ms + execute_ms;
++                totals[0] += as_ms;
++                totals[1] += trace_ms;
++                totals[2] += host_ms;
++                totals[3] += verify_ms;
++                samples.push(host_ms);
++                eprintln!("VK_DXR_DYNAMIC mode={mode} epoch={frame} rays={RAYS} hits={hits} misses={misses} vertex_z={vertex_z:.5} instance_z={instance_z:.5} blas_build={} blas_refit={} tlas_build=1 fallback=0 edit_ms={edit_ms:.3} record_ms={record_ms:.3} execute_ms={execute_ms:.3} host_ms={host_ms:.3} as_ms={as_ms:.6} trace_ms={trace_ms:.6} copy_ms={copy_ms:.6} verify_ms={verify_ms:.3}", u32::from(!refit), u32::from(refit));
++            }
++            let final_counts = dynamic_counts();
++            assert_eq!(final_counts, [initial[0]+if refit { 0 } else { FRAMES as u64 },
++                initial[1]+if refit { FRAMES as u64 } else { 0 }, initial[2]+FRAMES as u64,
++                initial[3], initial[4]+FRAMES as u64, initial[5]+FRAMES as u64, initial[6]]);
++            samples.sort_by(f64::total_cmp);
++            let median = (samples[FRAMES/2-1]+samples[FRAMES/2])/2.0;
++            eprintln!("VK_DXR_DYNAMIC_COMPLETE mode={mode} frames={FRAMES} rays={} blas_builds={} blas_refits={} tlas_builds={FRAMES} fallbacks=0 median_host_ms={median:.6} avg_as_ms={:.6} avg_trace_ms={:.6} avg_host_ms={:.6} avg_verify_ms={:.6}",
++                FRAMES*RAYS, if refit { 0 } else { FRAMES }, if refit { FRAMES } else { 0 },
++                totals[0]/FRAMES as f64, totals[1]/FRAMES as f64, totals[2]/FRAMES as f64, totals[3]/FRAMES as f64);
++        }
+         if multi {
+             // Each slot owns an allocator/list, output, readback and timestamp heap.
+             // The shared TLAS/PSO/poison are read-only. No slot is reset, mapped or
+@@ -5238,7 +5355,7 @@ mod tests {
+                                     D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                                 list.list.EndQuery(stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                             }
+-                            record_query(list, out, back, stamps, salt);
++                            record_query(list, out, back, stamps, tva, salt);
+                             assert!(list.vk_record_ids().is_empty());
+                             list.close();
+                             let number = host.vk_test_publish_split(list);
