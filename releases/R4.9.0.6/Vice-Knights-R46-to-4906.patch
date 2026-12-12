@@ -1,0 +1,1872 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index ff045272fcc82cdfc8f77838f48b82595f0a7a2f..a5c0b9dcceed97fa8b587fcc2aeeaee2c2160118 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,4 +1,32 @@
+ # Vice Knights release notes
++
++## 4.9.0.6 - Startup cache and wave32 translation
++
++- Check the current driver library and cached translations before a launcher preload. Keep explicit repair and on-demand creation.
++- Add full-wave mask analysis for converged wave32 compute groups with 32 threads. Keep divergent definitions unsupported unless the existing branch widening proves a valid lowering.
++- Draw a custom gradient VI on the launcher. Read the optional five-scene movie duration and keep the three-scene fallback.
++
++## 4.9.0.4 and 4.9.0.5 - Archive residency experiments
++
++- Add an optional reserve for small reads. Support a 4096 MiB payload ceiling with more entries per shard, plus runtime payload counters.
++- Keep 32 MiB as the reader default. No graphics settings change is required.
++
++## 4.9.0.3 — Selectable resident archive cache
++
++- Added a 128 MiB resident payload budget alongside the 32 MiB default. The runtime logs the chosen budget on initialization.
++- The cinematic launcher starts with the resolution selected in the adjacent native profile.
++- An optional same-stem M4A soundtrack loops at 35% volume while the cinematic window is open.
++- An optional same-stem `.youtube` marker enables a separately packaged chapter player for interactive launches when local M4A audio is absent.
++
++## 4.9.0.2 — Resident archive chunks
++
++- Added a bounded resident reader for compressed chunks through 1 MiB. Overlapping requests with identical ranges share a file read and keep their own output destinations and completion signals.
++- Added concurrent-load, eviction, failure-retry and queue-completion tests. Recent chunks can be served again until the working set moves on.
++
++## 4.9.0.1 · Local streaming experiment
++
++- Added an opt-in archive range cache to the DirectStorage request handler. It retains successfully read compressed input under a per-process 32 MiB payload limit.
++- Added queue completion, byte comparison, reopening identity and concurrent-reader lifetime checks. The local replay test accepts a list of archive paths and recorded offsets and sizes.
+ 
+ ## 4.4.0.1 · December 11, 2026
+ 
+diff --git a/README.md b/README.md
+index 6e5281ce4257919738215c48885efe3ccea6bdef..0893362cee41dc07912d5b8512ac80b99583545a 100644
+--- a/README.md
++++ b/README.md
+@@ -1,4 +1,32 @@
+ # VIctory on NVIDIA
++
++## Vice Knights 4.9.0.6
++
++**Play** loads saved D3D12 pipelines as the renderer asks for them. In the native launcher, **Preload + Play** now checks whether the driver accepts the saved library and whether a sample from the shader book decodes under the active translator settings. A successful check skips the all-files scan and offline warm-up. The renderer still checks each actual request and can build missing entries. A cold or incompatible cache takes the preparation path. F1's preload and the explicit CLI preload are still full maintenance operations.
++
++Keep the cache folder beside the native launcher between starts. Each adapter has its own pipeline library. A locally generated library may contain game data and is unsuitable for distribution. The optional movie supports the original three 9-second scenes and a five-scene 45-second cut. No movie, music or personal art is included in this patch.
++
++For an optional 4 GiB resident archive payload ceiling, set `VICTORY_DSTORAGE_IO=resident` and `VICTORY_DSTORAGE_RESIDENT_MIB=4096` in the native profile. This consumes system RAM on demand. Metadata, in-flight reads and the game's allocations need additional memory. Use 128 MiB instead on memory-constrained systems. No configuration here guarantees a frame rate.
++
++## Vice Knights R4.9 streaming experiment
++
++Version 4.9.0.3 lets a resident-reader profile choose a 32 or 128 MiB process-wide compressed payload budget. To try native 4K with 128 MiB, put these lines in `ViceKnights.native4k` beside the executable, open the launcher and press **Play**.
++
++```ini
++VICTORY_DSTORAGE_IO=resident
++VICTORY_DSTORAGE_RESIDENT_MIB=128
++VICTORY_MENU_RES=4k
++```
++
++The default budget is 32 MiB. The launcher reads the profile’s starting resolution and lets you change it before Play. The first eligible archive request logs the active budget in MiB. Each individual cached range can be up to 1 MiB.
++
++To play a local soundtrack, put an M4A audio file beside the cinematic launcher with the same base name. For `ViceKnights-128.exe`, use `ViceKnights-128.m4a`. The launcher plays it in a separate audio stream at 35% volume, loops it while the cinematic window is open, and stops it when the window closes. Music is optional. A missing or unreadable file leaves the launcher usable.
++
++A private package can also open a visible player for a web video chapter. For `ViceKnights-128.exe`, enable that player with a `ViceKnights-128.youtube` marker beside the executable and place the separately built companion at `soundtrack\ViceKnightsMusic.exe`. A local M4A takes precedence. The marker enables the companion, which selects the chapter. The native launcher passes its process ID and cinematic window handle to the companion so it can follow that window. The helper is optional at build time and runs only when present.
++
++Version 4.9.0.2 adds `VICTORY_DSTORAGE_IO=resident`. The first request fetches a compressed chunk of up to 1 MiB. Requests for the same open file, byte offset and length share that read. The Windows reader retains recently requested chunks in a 32 MiB cache, gives a recently hit chunk another turn before eviction, and makes room as demand moves through the archives. Each request still decodes into its own destination and signals through the original queue. Larger chunks and uncompressed inputs use the reference reader. The handles mode is the default.
++
++In the diagnostic Windows launcher, set `VICTORY_DSTORAGE_IO=ranges` for the archive reader or `VICTORY_DSTORAGE_IO=handles` for the reference path. The reader reuses compressed input from earlier successful reads on the same open archive. Each lookup requires the same offset and byte count. Uncompressed reads, chunks above 64 KiB and cache misses use the existing file reader. The cache retains up to 32 MiB of payload across open archives. The game’s decompression, destination writes and queue status handling still run for each request.
+ 
+ ## Vice Knights cinematic launcher R4.4
+ 
+diff --git a/apps/victory/cinema/brand.rc b/apps/victory/cinema/brand.rc
+index 45387eddc3827285d57279d0e46e1257e22f4916..b166d492d6b60a4caaf6bce7f0f60238cd2b2713 100644
+--- a/apps/victory/cinema/brand.rc
++++ b/apps/victory/cinema/brand.rc
+@@ -1,7 +1,7 @@
+ 101 ICON "knight.ico"
+ 1 VERSIONINFO
+- FILEVERSION 4,6,0,1
+- PRODUCTVERSION 4,6,0,1
++ FILEVERSION 4,9,0,6
++ PRODUCTVERSION 4,9,0,6
+  FILEOS 0x40004L
+  FILETYPE 0x1L
+ BEGIN
+@@ -11,11 +11,11 @@
+   BEGIN
+    VALUE "CompanyName", "Vice Knights\0"
+    VALUE "FileDescription", "Vice Knights Performance Launcher\0"
+-   VALUE "FileVersion", "4.6.0.1\0"
++   VALUE "FileVersion", "4.9.0.6\0"
+    VALUE "InternalName", "ViceKnights\0"
+    VALUE "OriginalFilename", "ViceKnights.exe\0"
+    VALUE "ProductName", "Vice Knights\0"
+-   VALUE "ProductVersion", "4.6.0.1\0"
++   VALUE "ProductVersion", "4.9.0.6\0"
+    VALUE "Comments", "R4.3A renderer with native DLAA | GPL-3.0-or-later\0"
+   END
+  END
+diff --git a/apps/victory/cinema/player.cpp b/apps/victory/cinema/player.cpp
+index 062fbe66879d53759479498c1d33f4cb893d530d..4cef8103bc697b4538c2aaf8e038ad296408a099 100644
+--- a/apps/victory/cinema/player.cpp
++++ b/apps/victory/cinema/player.cpp
+@@ -16,6 +16,7 @@
+ #include <atomic>
+ #include <cmath>
+ #include <cstdio>
++#include <filesystem>
+ #include <memory>
+ #include <string>
+ #include <vector>
+@@ -28,6 +29,7 @@
+ struct Events final:IMFMediaEngineNotify {
+     std::atomic<ULONG> refs{1};
+     std::atomic<DWORD> error{0};
++    std::atomic<bool> playing{false};
+     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** p) override {
+         if(!p)return E_POINTER;
+         *p=nullptr;
+@@ -39,6 +41,9 @@
+     HRESULT STDMETHODCALLTYPE EventNotify(DWORD kind,DWORD_PTR a,DWORD b) override {
+         if(kind==MF_MEDIA_ENGINE_EVENT_NOTIFYSTABLESTATE)SetEvent((HANDLE)a);
+         if(kind==MF_MEDIA_ENGINE_EVENT_ERROR)error=b?b:DWORD(a);
++        if(kind==MF_MEDIA_ENGINE_EVENT_PLAYING)playing=true;
++        if(kind==MF_MEDIA_ENGINE_EVENT_PAUSE || kind==MF_MEDIA_ENGINE_EVENT_WAITING ||
++           kind==MF_MEDIA_ENGINE_EVENT_ENDED || kind==MF_MEDIA_ENGINE_EVENT_ERROR)playing=false;
+         return S_OK;
+     }
+ };
+@@ -48,6 +53,7 @@
+     float lastDraw=-1;
+     bool pipelineShot=false;
+     float time=0;
++    int scenes=3;
+     std::wstring evidence;
+     FILE* log=nullptr;
+     ComPtr<ID3D11Device> dev;
+@@ -59,12 +65,17 @@
+     ComPtr<ID2D1RenderTarget> dc;
+     ComPtr<ID2D1SolidColorBrush> ink;
+     ComPtr<ID2D1LinearGradientBrush> shade,sky;
++    ComPtr<ID2D1LinearGradientBrush> sunset;
++    ComPtr<ID2D1PathGeometry> numeral;
+     ComPtr<ID2D1Bitmap> film,logo,banner;
+     ComPtr<IMFDXGIDeviceManager> manager;
+     ComPtr<Events> events;
+     ComPtr<IMFMediaEngine> engine;
++    ComPtr<Events> musicEvents;
++    ComPtr<IMFMediaEngine> music;
+     std::map<int,ComPtr<IDWriteTextFormat>> fonts;
+     ~Player(){
++        stop_music();
+         if(log){fprintf(log,"closed video_frames=%d\n",frames);fclose(log);}
+         stop();
+         film.Reset();video.Reset();dc.Reset();back.Reset();swap.Reset();
+@@ -75,8 +86,48 @@
+         if(engine){engine->Shutdown();engine.Reset();}
+         manager.Reset();events.Reset();valid=false;
+     }
++    void start_mf(){
++        if(!mf){check(MFStartup(MF_VERSION));mf=true;}
++    }
++    static ComPtr<IMFMediaEngine> create_engine(IMFAttributes* attrs,DWORD flags){
++        ComPtr<IMFMediaEngineClassFactory> factory;
++        check(CoCreateInstance(CLSID_MFMediaEngineClassFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory)));
++        ComPtr<IMFMediaEngine> result;
++        check(factory->CreateInstance(flags,attrs,&result));
++        return result;
++    }
++    static void set_source(IMFMediaEngine* target,const wchar_t* file){
++        wchar_t url[8192];DWORD len=ARRAYSIZE(url);
++        check(UrlCreateFromPathW(file,url,&len,0));
++        BSTR source=SysAllocString(url);
++        if(!source)throw HRESULT(E_OUTOFMEMORY);
++        const HRESULT hr=target->SetSource(source);
++        SysFreeString(source);
++        check(hr);
++    }
++    void stop_music(){
++        if(music){
++            const HRESULT hr=music->Shutdown();
++            if(log)fprintf(log,"soundtrack shutdown=%08lx\n",hr);
++            music.Reset();
++        }
++        musicEvents.Reset();
++    }
++    void play_music(const wchar_t* file){
++        start_mf();
++        ComPtr<IMFAttributes> attrs;
++        check(MFCreateAttributes(&attrs,1));
++        musicEvents.Attach(new Events);
++        check(attrs->SetUnknown(MF_MEDIA_ENGINE_CALLBACK,musicEvents.Get()));
++        music=create_engine(attrs.Get(),MF_MEDIA_ENGINE_AUDIOONLY);
++        check(music->SetVolume(0.35));
++        check(music->SetMuted(FALSE));
++        check(music->SetLoop(TRUE));
++        set_source(music.Get(),file);
++        check(music->Play());
++    }
+     void play(const wchar_t* file){
+-        check(MFStartup(MF_VERSION));mf=true;
++        start_mf();
+         UINT token=0;
+         check(MFCreateDXGIDeviceManager(&token,&manager));
+         check(manager->ResetDevice(dev.Get(),token));
+@@ -86,13 +137,8 @@
+         check(attrs->SetUnknown(MF_MEDIA_ENGINE_CALLBACK,events.Get()));
+         check(attrs->SetUnknown(MF_MEDIA_ENGINE_DXGI_MANAGER,manager.Get()));
+         check(attrs->SetUINT32(MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,DXGI_FORMAT_B8G8R8A8_UNORM));
+-        ComPtr<IMFMediaEngineClassFactory> factory;
+-        check(CoCreateInstance(CLSID_MFMediaEngineClassFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory)));
+-        check(factory->CreateInstance(MF_MEDIA_ENGINE_REAL_TIME_MODE,attrs.Get(),&engine));
+-        wchar_t url[8192];DWORD len=ARRAYSIZE(url);
+-        check(UrlCreateFromPathW(file,url,&len,0));
+-        BSTR source=SysAllocString(url);
+-        auto result=engine->SetSource(source);SysFreeString(source);check(result);
++        engine=create_engine(attrs.Get(),MF_MEDIA_ENGINE_REAL_TIME_MODE);
++        set_source(engine.Get(),file);
+         check(engine->SetLoop(TRUE));engine->SetMuted(TRUE);check(engine->Play());
+     }
+     void init(HWND hwnd,const wchar_t* file,const unsigned char* art,const wchar_t* dir,bool loading){
+@@ -131,6 +177,25 @@
+             check(dc->CreateLinearGradientBrush(LinearGradientBrushProperties(Point2F(0,y1),Point2F(0,y2)),ramp.Get(),b));
+         };
+         fade(H-217,H-5,.99f,&shade);fade(127,0,.7f,&sky);
++        // Cut the two slanted numerals once. The split bands pick up the
++        // horizon at the marina. The same geometry serves the loading view.
++        D2D1_GRADIENT_STOP colors[]={
++            {0.f,ColorF(0x8d69ff)},{.36f,ColorF(0xf243bd)},
++            {.62f,ColorF(0xff5984)},{.825f,ColorF(0xff9149)},{1.f,ColorF(0xffdc77)}};
++        ComPtr<ID2D1GradientStopCollection> stops;
++        check(dc->CreateGradientStopCollection(colors,5,&stops));
++        check(dc->CreateLinearGradientBrush(LinearGradientBrushProperties(Point2F(0,0),Point2F(0,37)),stops.Get(),&sunset));
++        check(d2d->CreatePathGeometry(&numeral));
++        ComPtr<ID2D1GeometrySink> path;
++        check(numeral->Open(&path));
++        auto contour=[&](const D2D1_POINT_2F* pts,UINT n){
++            path->BeginFigure(pts[0],D2D1_FIGURE_BEGIN_FILLED);
++            path->AddLines(pts+1,n-1);
++            path->EndFigure(D2D1_FIGURE_END_CLOSED);
++        };
++        const D2D1_POINT_2F v[]={{0,0},{11,0},{15,23},{29,0},{41,0},{17,37},{8,37}};
++        const D2D1_POINT_2F i[]={{44,0},{55,0},{47,37},{36,37}};
++        contour(v,7);contour(i,4);check(path->Close());
+         check(dc->CreateBitmap(SizeU(1440,480),art,1440*4,BitmapProperties(pf),&banner));
+         // Extract the existing wordmark from the approved banner at runtime.
+         std::vector<unsigned> pixels(926*95);
+@@ -152,6 +217,14 @@
+                 play(file);
+             }catch(HRESULT h){if(log)fprintf(log,"media init %08lx\n",h);stop();}
+         }else if(log)fprintf(log,"No reel, using banner\n");
++        if(file && *file){
++            const auto sidecar=std::filesystem::path(file).replace_extension(L".m4a");
++            const DWORD attributes=GetFileAttributesW(sidecar.c_str());
++            if(attributes!=INVALID_FILE_ATTRIBUTES && !(attributes&FILE_ATTRIBUTE_DIRECTORY)){
++                try{play_music(sidecar.c_str());}
++                catch(HRESULT hr){if(log)fprintf(log,"soundtrack init error %08lx\n",hr);stop_music();}
++            }
++        }
+     }
+     void text(const wchar_t* s,float x,float y,float w,int size,unsigned color,bool center=false,bool bold=true){
+         auto &font=fonts[size*4+2*int(center)+int(bold)];
+@@ -187,6 +260,10 @@
+         text(s,x,567,w,17,primary?0x130918:0xffffff,true);
+     }
+     void poll(){
++        if(music && musicEvents->error){
++            if(log)fprintf(log,"soundtrack playback error %08lx\n",musicEvents->error.load());
++            stop_music();
++        }
+         if(!engine)return;
+         if(events->error){
+             if(log)fprintf(log,"media error %08lx\n",events->error.load());
+@@ -197,6 +274,8 @@
+             RECT dst={0,0,W,H}; MFARGB black={0,0,0,255};
+             if(SUCCEEDED(engine->TransferVideoFrame(video.Get(),nullptr,&dst,&black))){
+                 valid=true;frames++;time=float(engine->GetCurrentTime());
++                const auto duration=engine->GetDuration();
++                scenes=(duration>44.5 && duration<45.5)?5:3;
+             }
+         }
+     }
+@@ -234,18 +313,37 @@
+         dc->FillRectangle(RectF(0,H-217,W,H),shade.Get());
+         dc->FillRectangle(RectF(0,0,W,127),sky.Get());
+         if(valid)dc->DrawBitmap(logo.Get(),RectF(38,33,327,63));
++        if(numeral && sunset){
++            D2D1_MATRIX_3X2_F before;
++            dc->GetTransform(&before);
++            const float x=valid?337.f:885.f,y=valid?29.f:224.f,k=valid?1.f:2.5f;
++            auto at=Matrix3x2F::Scale(k,k)*Matrix3x2F::Translation(x,y);
++            dc->SetTransform(at*Matrix3x2F::Translation(0,2*k));
++            ink->SetColor(ColorF(0x23052f,.94f));
++            dc->DrawGeometry(numeral.Get(),ink.Get(),4);
++            dc->SetTransform(at);
++            ink->SetColor(ColorF(0xffebfa));
++            dc->DrawGeometry(numeral.Get(),ink.Get(),2.4f);
++            dc->FillGeometry(numeral.Get(),sunset.Get());
++            line(8,28,22,28,1.25f,0x7b225c,.78f);
++            line(39,28,48,28,1.25f,0x7b225c,.78f);
++            dc->SetTransform(before);
++        }
+         constexpr auto pink=0xff65a8, white=0xffffff, cyan=0x81f7f2;
+         line(1067,46,1081,46,2,hover==4?pink:white);
+         line(1106,38,1120,52,2,hover==3?pink:white);
+         line(1106,52,1120,38,2,hover==3?pink:white);
+         if(!mode){
+-            int i=int((time+.5f)/9)%3;
+-            const wchar_t* titles[]={L"Last light at the marina",L"The velvet handoff",L"Midnight on the causeway"};
+-            const wchar_t* tags[]={L"01   /   WATERFRONT",L"02   /   CLUB MIRAGE",L"03   /   SOUTH KEY"};
++            int i=int((time+.5f)/9)%scenes;
++            const wchar_t* titles[]={L"Last light at the marina",L"The velvet handoff",L"Midnight on the causeway",
++                                     L"Neon after the rain",L"Out before sunrise"};
++            const wchar_t* tags[]={L"01   /   WATERFRONT",L"02   /   CLUB MIRAGE",L"03   /   SOUTH KEY",
++                                   L"04   /   THE NIGHT MEET",L"05   /   PORT AZUL"};
+             text(valid?tags[i]:L"VICE KNIGHTS",42,517,500,14,cyan);
+             text(valid?titles[i]:L"Ready to play",40,540,600,37,white);
+-            for(int k=0;k<3;k++)line(43+float(k)*43,606,78+float(k)*43,606,3,k==i?pink:white,k==i?1.f:.39f);
+-            text(L"R4.6   /   NATIVE DLAA",192,596,160,13,0xdbdae6);
++            const float pitch=129.f/scenes;
++            for(int k=0;k<scenes;k++)line(43+k*pitch,606,43+(k+1)*pitch-7,606,3,k==i?pink:white,k==i?1.f:.39f);
++            text(L"R4.9   /   NATIVE DLAA",192,596,160,13,0xdbdae6);
+             selector(705,194,L"RESOLUTION    [R]",stage,hover==5);
+             selector(915,196,L"FRAME LIMIT    [F]",detail,hover==6);
+             MEMORYSTATUSEX mem{};
+@@ -283,6 +381,10 @@
+                 GetProcessMemoryInfo(GetCurrentProcess(),reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&m),sizeof(m));
+                 fprintf(log,"elapsed=%.2f media=%.3f frames=%d working_set=%zu private=%zu stage=%lld/%lld\n",
+                     seconds,time,frames,m.WorkingSetSize,m.PrivateUsage,n,total);
++                if(music){
++                    fprintf(log,"soundtrack playing=%d position=%.3f loop=%d volume=%.2f\n",
++                        int(musicEvents->playing.load()),music->GetCurrentTime(),int(music->GetLoop()),music->GetVolume());
++                }
+                 fflush(log);lastLog=int(seconds);
+             }
+             if(mode==1 && total>0 && !pipelineShot && wcsstr(stage,L"PIPELINE")){
+@@ -290,8 +392,8 @@
+                 try{capture();}catch(HRESULT e){fprintf(log,"capture error %08lx\n",e);}
+                 snaps=old;pipelineShot=true;
+             }
+-            const float at[]={1.2f,10.8f,20.f,27.9f};
+-            if(snaps<4 && (seconds>=at[snaps] || (mode==1 && snaps==0 && total>0))){
++            const float at[]={1.2f,10.8f,20.f,28.5f,37.5f,46.5f};
++            if(snaps<(mode==1?4:scenes+1) && (seconds>=at[snaps] || (mode==1 && snaps==0 && total>0))){
+                 try{capture();}catch(HRESULT e){fprintf(log,"capture error %08lx\n",e);}
+                 snaps++;
+             }
+diff --git a/apps/victory/src/main.rs b/apps/victory/src/main.rs
+index 2b50397137d40f12c2e33009cc9ee5bb6ad182bb..54f6249c0d59cb798577920ec2ad98c0d705c3c8 100644
+--- a/apps/victory/src/main.rs
++++ b/apps/victory/src/main.rs
+@@ -611,6 +611,16 @@
+     match_d3d12_core();
+     #[cfg(windows)]
+     check_d3d12_beside();
++    #[cfg(all(windows, feature = "vk-launcher"))]
++    if std::env::args_os().nth(1).is_some_and(|v| v == "--vk-cache-check") {
++        play::apply_defaults();
++        let cfg = victory_core::Config::load()?;
++        anyhow::ensure!(
++            victory_hle::known_pipelines::startup_cache_ready(cfg.cache_subdir("shaders")?),
++            "No compatible startup cache"
++        );
++        return Ok(());
++    }
+     // Before anything else can take the address space it needs.
+     #[cfg(windows)]
+     victory_hle::reserve_upload_space();
+@@ -637,18 +647,27 @@
+     #[cfg(windows)]
+     if let Command::Play(options) = &cli.command {
+         // (Read before `prepare` clears the `VICTORY_...` variables: the menu's restart sets it.)
+-        let preload = options.preload || std::env::var_os("VICTORY_PRELOAD").is_some_and(|v| v == "1");
++        let repair = options.preload || std::env::var_os("VICTORY_PRELOAD").is_some_and(|v| v == "1");
+         #[cfg(feature = "vk-launcher")]
+-        let preload = preload || from_launcher;
++        let preload = repair || from_launcher;
++        #[cfg(not(feature = "vk-launcher"))]
++        let preload = repair;
+         let clear = std::env::var_os("VICTORY_CLEAR_SHADERS").is_some_and(|v| v == "1");
+         let done = play::prepare(options).and_then(|ready| {
+             // Not clearing is said and the start goes on: the game makes what it finds missing.
+             if clear && let Err(e) = play::clear_shaders() {
+                 println!("The shader cache was not cleared: {e:#}. Starting the game.");
+             }
+-            // An explicit request also runs when the automatic preload already completed.
++            // Keep F1 and --preload as explicit full repair paths. The native
++            // launcher's Prepare button only needs a cold pass on a miss.
+             if preload || ready.warmup_mark.is_some() {
+-                play::preload(&ready.exe, ready.warmup_mark.as_deref());
++                #[cfg(feature = "vk-launcher")]
++                let reuse = bare && !repair && !clear && play::saved_startup();
++                #[cfg(not(feature = "vk-launcher"))]
++                let reuse = false;
++                if !reuse {
++                    play::preload(&ready.exe, ready.warmup_mark.as_deref());
++                }
+             }
+             victory_core::logging::init("info");
+             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
+diff --git a/apps/victory/src/play.rs b/apps/victory/src/play.rs
+index ad4126d7183195e8811a55fd60f55467ebcdff73..77d5f4c4698747a002c85c6308e298724be01861 100644
+--- a/apps/victory/src/play.rs
++++ b/apps/victory/src/play.rs
+@@ -371,6 +371,33 @@
+     finish_preload(done, warmup_mark, began.elapsed().as_secs_f64() / 60.0);
+ }
+ 
++/// Isolate the compatibility check so the driver device, pipeline mapping
++/// and writer lock are released before the real runtime initializes.
++#[cfg(feature = "vk-launcher")]
++pub(crate) fn saved_startup() -> bool {
++    use std::os::windows::process::CommandExt;
++    let started = std::time::Instant::now();
++    let ok = std::env::current_exe().and_then(|exe| {
++        std::process::Command::new(exe)
++            .arg("--vk-cache-check")
++            .env_remove("VICTORY_LOG_FILE")
++            .creation_flags(0x08000000) // CREATE_NO_WINDOW
++            .status()
++    }).is_ok_and(|s| s.success());
++    let status = if ok { "reuse" } else { "prepare" };
++    let line = format!("Vice Knights startup cache {status} in {} ms", started.elapsed().as_millis());
++    println!("{line}");
++    #[cfg(feature = "diagnostics")]
++    if let Some(dir) = std::env::var_os("VK_EVIDENCE_DIR").filter(|p| !p.is_empty()) {
++        use std::io::Write;
++        if let Ok(mut f) = std::fs::OpenOptions::new().create_new(true)
++            .write(true).open(PathBuf::from(dir).join(format!("startup-{}.log", std::process::id()))) {
++            let _ = writeln!(f, "{line}");
++        }
++    }
++    ok
++}
++
+ fn finish_preload(done: std::io::Result<std::process::ExitStatus>, warmup_mark: Option<&Path>, minutes: f64) {
+     match done {
+         Ok(s) if s.success() => {
+diff --git a/apps/victory/src/vk_launcher.rs b/apps/victory/src/vk_launcher.rs
+index 72763da32c7242412170e88a4479bd2cd72c4b39..5d5f527494f475c85afc97f929a9a86e883bc1d7 100644
+--- a/apps/victory/src/vk_launcher.rs
++++ b/apps/victory/src/vk_launcher.rs
+@@ -27,6 +27,14 @@
+ impl NativeProfile {
+     fn initial() -> Self {
+         Self { four_k: false, fps: 60 }
++    }
++    fn from_package(exe: &std::path::Path) -> Self {
++        let settings = std::fs::read_to_string(exe.with_extension("native4k")).unwrap_or_default();
++        let resolution = settings.trim_start_matches('\u{feff}').lines().rev()
++            .filter_map(|line| line.split_once('='))
++            .find(|(key, _)| key.trim() == "VICTORY_MENU_RES")
++            .map(|(_, value)| value.trim());
++        Self { four_k: resolution == Some("4k"), ..Self::initial() }
+     }
+     fn benchmark(value: &str) -> Option<Self> {
+         let (resolution, cap) = value.split_once('@')?;
+@@ -396,7 +404,8 @@
+     } else {
+         "Vice Knights | Loading"
+     });
+-    let path = std::env::current_exe()?.with_extension("mp4");
++    let exe = std::env::current_exe()?;
++    let path = exe.with_extension("mp4");
+     let movie: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+     let dir: Vec<u16> = std::env::var_os("VK_EVIDENCE_DIR")
+         .unwrap_or_default()
+@@ -462,7 +471,7 @@
+         };
+         VIEW.with(|v| {
+             *v.borrow_mut() = Some(View {
+-                profile: benchmark.unwrap_or_else(NativeProfile::initial),
++                profile: benchmark.unwrap_or_else(|| NativeProfile::from_package(&exe)),
+                 benchmark: benchmark.is_some(),
+                 progress,
+                 began: Instant::now(),
+@@ -475,6 +484,20 @@
+             })
+         });
+         ShowWindow(hwnd, SW_SHOW);
++        if !preview && benchmark.is_none() && exe.with_extension("youtube").is_file()
++            && !exe.with_extension("m4a").is_file()
++            && let Some(package) = exe.parent()
++        {
++            // The optional player follows this specific window through close or handoff.
++            let helper = package.join("soundtrack").join("ViceKnightsMusic.exe");
++            if helper.is_file() {
++                let _ = Command::new(helper)
++                    .arg("--launcher-pid").arg(std::process::id().to_string())
++                    .arg("--launcher-hwnd").arg((hwnd as usize).to_string())
++                    .current_dir(package)
++                    .spawn();
++            }
++        }
+         let mut msg: MSG = std::mem::zeroed();
+         loop {
+             let status = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
+@@ -662,6 +685,24 @@
+ mod tests {
+     use super::*;
+     #[test]
++    fn packaged_resolution_starts_the_interactive_menu_at_4k_only_when_selected() {
++        let folder = tempfile::tempdir().unwrap();
++        let exe = folder.path().join("ViceKnights-128.exe");
++        let profile = exe.with_extension("native4k");
++        std::fs::write(folder.path().join("ViceKnights.native4k"), "VICTORY_MENU_RES=4k").unwrap();
++        assert_eq!(NativeProfile::from_package(&exe), NativeProfile::initial());
++        std::fs::write(&profile, "\u{feff}VICTORY_MENU_RES = 4k\r\n").unwrap();
++        let chosen = NativeProfile::from_package(&exe);
++        assert_eq!(chosen, NativeProfile { four_k: true, fps: 60 });
++        let mut menu = Vec::new();
++        chosen.apply(&mut menu);
++        assert!(menu.contains(&("VICTORY_MENU_RES".to_owned(), "4k".to_owned())));
++        for text in ["VICTORY_MENU_RES=4k\nVICTORY_MENU_RES=1440", "VICTORY_MENU_RES=invalid"] {
++            std::fs::write(&profile, text).unwrap();
++            assert_eq!(NativeProfile::from_package(&exe), NativeProfile::initial());
++        }
++    }
++    #[test]
+     fn benchmark_accepts_only_supported_profiles() {
+         for invalid in ["", "4k", "4k@0", "1080@60", "4k@120x", "1440@30"] {
+             assert_eq!(NativeProfile::benchmark(invalid), None);
+diff --git a/crates/victory-gpu/src/cardmeter.rs b/crates/victory-gpu/src/cardmeter.rs
+index 38e953121053f9f08e2701d95987955f396d58ce..88e3ab3ac64c63e8f871cf7fe48db577ba6ff957 100644
+--- a/crates/victory-gpu/src/cardmeter.rs
++++ b/crates/victory-gpu/src/cardmeter.rs
+@@ -13,7 +13,7 @@
+ //!
+ //! Here a list gets one timestamp where it begins and one where it ends,
+ //! both resolved into one read-back buffer by the list itself. The card
+-//! writes them when it gets there; a pair is read a second and a half
++//! writes them when it gets there; a pair is read a second
+ //! after it was recorded, when every flight of that time has long landed,
+ //! and its length goes to the totals by kind. So the frame-rate
+ //! line's card figures are of the frames of a moment ago: right for the
+@@ -58,16 +58,61 @@
+ 
+ /// A pair being recorded: its place in the ring, or none.
+ #[derive(Clone, Copy)]
+-pub(crate) struct Span(u32);
++pub(crate) struct Span(u64);
+ 
+ impl Span {
+-    pub(crate) const NONE: Span = Span(u32::MAX);
++    pub(crate) const NONE: Span = Span(u64::MAX);
+     /// For keeping in an atomic.
+-    pub(crate) fn raw(self) -> u32 {
++    pub(crate) fn raw(self) -> u64 {
+         self.0
+     }
+-    pub(crate) fn from_raw(raw: u32) -> Span {
++    pub(crate) fn from_raw(raw: u64) -> Span {
+         Span(raw)
++    }
++    fn pair(self) -> u32 {
++        (self.0 % u64::from(PAIRS)) as u32
++    }
++}
++
++/// Classification at submission time. Only NoWait and Wait are candidates
++/// for another queue. A repeated recording only has one timestamp pair.
++#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
++pub(crate) enum Route {
++    NoWait, Wait, GraphicsOnly, Direct, Repeated,
++    #[default]
++    Unassigned,
++}
++
++struct Pending {
++    ticket: u64,
++    kind: Kind,
++    at: std::time::Instant,
++    route: Route,
++}
++
++type PendingQueue = std::collections::VecDeque<Pending>;
++
++/// Monotonic tickets, not recycled heap offsets, identify the recording.
++/// Never assign an old submission to a new user of its query pair.
++fn classify(queue: &mut PendingQueue, ticket: u64, route: Route) -> bool {
++    let Some(front) = queue.front() else { return false };
++    let Some(index) = ticket.checked_sub(front.ticket).and_then(|n| usize::try_from(n).ok()) else { return false };
++    let Some(p) = queue.get_mut(index) else { return false };
++    if p.ticket != ticket || !matches!(p.kind, Kind::Lists) {
++        return false;
++    }
++    p.route = if p.route == Route::Unassigned { route } else { Route::Repeated };
++    true
++}
++
++pub(crate) fn classify_submission(tickets: impl Iterator<Item = u64>, route: Route) {
++    if !on() { return; }
++    let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
++    let Some(Some(m)) = meter.as_mut() else { return };
++    for ticket in tickets {
++        if !classify(&mut m.pending, ticket, route) {
++            m.missed += 1;
++        }
+     }
+ }
+ 
+@@ -78,9 +123,12 @@
+     mapped: usize,
+     /// Ticks a second of the queue's clock.
+     frequency: u64,
+-    next: u32,
+-    /// Pairs recorded and not read yet: place, kind, when recorded.
+-    pending: std::collections::VecDeque<(u32, Kind, std::time::Instant)>,
++    next: u64,
++    pending: PendingQueue,
++    /// List microseconds by planned route. These are direct queue
++    /// timestamp intervals, never a prediction of time saved.
++    routes: [u64; 6],
++    missed: u64,
+     /// What the list of a pair mostly is ([`end_named`]), by place, until
+     /// the pair is read.
+     names: std::collections::HashMap<u32, String>,
+@@ -156,6 +204,8 @@
+             frequency,
+             next: 0,
+             pending: Default::default(),
++            routes: [0; 6],
++            missed: 0,
+             names: Default::default(),
+             by_name: Default::default(),
+             by_pipeline: Default::default(),
+@@ -185,6 +235,17 @@
+         ms(check_us),
+         checks as f64 / frames
+     );
++    if crate::host::two_queues::on() {
++        let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
++        let Some(Some(m)) = meter.as_mut() else { return };
++        let [ready, wait, held, direct, repeated, unassigned] = std::mem::take(&mut m.routes).map(ms);
++        let missed = std::mem::take(&mut m.missed);
++        drop(meter);
++        tracing::info!(
++            "planned queue GPU ms/frame ready={ready:.3} wait={wait:.3} held={held:.3} direct={direct:.3} \
++             repeated={repeated:.3} unassigned={unassigned:.3} missed={missed} frames={frames:.0}"
++        );
++    }
+ }
+ 
+ /// A list of `kind` begins here: the first timestamp of a pair.
+@@ -200,29 +261,39 @@
+     if m.pending.len() as u32 >= PAIRS - 64 {
+         return Span::NONE;
+     }
+-    let pair = m.next;
+-    m.next = (m.next + 1) % PAIRS;
+-    m.pending.push_back((pair, kind, std::time::Instant::now()));
++    let ticket = m.next;
++    if ticket == u64::MAX { return Span::NONE; }
++    m.next += 1;
++    let pair = Span(ticket).pair();
++    m.pending.push_back(Pending { ticket, kind, at: std::time::Instant::now(), route: Route::Unassigned });
+     // SAFETY: an open list and our query heap.
+     unsafe { list.EndQuery(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, pair * 2) };
+-    Span(pair)
++    Span(ticket)
+ }
+ 
+ /// The list ends here: the pair's second timestamp, and both go to the
+ /// read-back buffer when the card has run the list.
+ pub(crate) fn end(list: &ID3D12GraphicsCommandList, span: Span) {
+-    if span.0 == u32::MAX {
++    finish(list, span, None);
++}
++
++fn finish(list: &ID3D12GraphicsCommandList, span: Span, name: Option<String>) {
++    if span.0 == u64::MAX {
+         return;
+     }
+-    let meter = METER.lock().unwrap_or_else(|e| e.into_inner());
+-    let Some(Some(m)) = meter.as_ref() else {
++    let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
++    let Some(Some(m)) = meter.as_mut() else {
+         return;
+     };
++    let pair = span.pair();
++    if let Some(name) = name {
++        m.names.insert(pair, name);
++    }
+     // SAFETY: an open list, our heap and our read-back buffer, the pair's
+     // own sixteen bytes of it.
+     unsafe {
+-        list.EndQuery(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, span.0 * 2 + 1);
+-        list.ResolveQueryData(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, span.0 * 2, 2, &m.back, u64::from(span.0) * 16);
++        list.EndQuery(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, pair * 2 + 1);
++        list.ResolveQueryData(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, pair * 2, 2, &m.back, u64::from(pair) * 16);
+     }
+ }
+ 
+@@ -241,10 +312,10 @@
+ /// pipeline's time in the table.
+ pub(crate) fn begin_named(list: &ID3D12GraphicsCommandList, name: &str) -> Span {
+     let span = begin(list, Kind::Pipeline);
+-    if span.0 != u32::MAX {
++    if span.0 != u64::MAX {
+         let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
+         if let Some(Some(m)) = meter.as_mut() {
+-            m.names.insert(span.0, name.to_owned());
++            m.names.insert(span.pair(), name.to_owned());
+         }
+     }
+     span
+@@ -257,14 +328,8 @@
+ /// that names every command sends each list alone and needs the
+ /// device-removed notes).
+ pub(crate) fn end_named(list: &ID3D12GraphicsCommandList, span: Span, names: &std::collections::BTreeSet<String>) {
+-    if span.0 == u32::MAX {
+-        return;
+-    }
+-    end(list, span);
+-    let name = name_of(names);
+-    let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
+-    if let Some(Some(m)) = meter.as_mut() {
+-        m.names.insert(span.0, name);
++    if span.0 != u64::MAX {
++        finish(list, span, Some(name_of(names)));
+     }
+ }
+ 
+@@ -272,12 +337,11 @@
+ /// two of them (the set is in the order of the names, so a pass has the
+ /// same name every frame).
+ fn name_of(names: &std::collections::BTreeSet<String>) -> String {
+-    let short = |n: &String| n.chars().take(60).collect::<String>();
+     let mut first = names.iter();
+     match (first.next(), first.next()) {
+         (None, _) => "no pipeline (copies, clears, barriers)".to_string(),
+-        (Some(a), None) => format!("1 pipeline: {}", short(a)),
+-        (Some(a), Some(b)) => format!("{} pipelines: {} / {}", names.len(), short(a), short(b)),
++        (Some(a), None) => format!("1 pipeline: {a:.60}"),
++        (Some(a), Some(b)) => format!("{} pipelines: {a:.60} / {b:.60}", names.len()),
+     }
+ }
+ 
+@@ -302,11 +366,14 @@
+         return;
+     };
+     let now = std::time::Instant::now();
+-    while let Some(&(pair, kind, at)) = m.pending.front() {
+-        if now.duration_since(at) < AFTER {
++    while let Some(p) = m.pending.front() {
++        if now.duration_since(p.at) < AFTER {
+             break;
+         }
++        let pair = Span(p.ticket).pair();
++        let (kind, route) = (p.kind, p.route);
+         m.pending.pop_front();
++        let name = m.names.remove(&pair);
+         // SAFETY: the pair's sixteen bytes of the mapped read-back buffer;
+         // the card wrote them long ago or never.
+         let (begin, end) = unsafe {
+@@ -329,14 +396,15 @@
+             Kind::Lists => {
+                 TOTALS[4].fetch_add(us, Relaxed);
+                 TOTALS[5].fetch_add(1, Relaxed);
+-                if let Some(name) = m.names.remove(&pair) {
++                m.routes[route as usize] += us;
++                if let Some(name) = name {
+                     let e = m.by_name.entry(name).or_insert((0, 0));
+                     e.0 += 1;
+                     e.1 += us;
+                 }
+             }
+             Kind::Pipeline => {
+-                if let Some(name) = m.names.remove(&pair) {
++                if let Some(name) = name {
+                     let e = m.by_pipeline.entry(name).or_insert((0, 0));
+                     e.0 += 1;
+                     e.1 += us;
+@@ -389,6 +457,48 @@
+     use super::*;
+ 
+     #[test]
++    fn recycled_pairs_do_not_inherit_a_route() {
++        let old = 19;
++        let fresh = old + u64::from(PAIRS);
++        assert_eq!(Span(old).pair(), Span(fresh).pair());
++        let mut pending = PendingQueue::from([Pending {
++            ticket: fresh, kind: Kind::Lists, at: std::time::Instant::now(), route: Route::Unassigned,
++        }]);
++        for ticket in [old, u64::MAX, fresh + 1] {
++            assert!(!classify(&mut pending, ticket, Route::NoWait));
++        }
++        assert_eq!(pending[0].route, Route::Unassigned);
++        assert!(classify(&mut pending, fresh, Route::Wait));
++        assert_eq!(pending[0].route, Route::Wait);
++        assert!(classify(&mut pending, fresh, Route::Direct));
++        assert_eq!(pending[0].route, Route::Repeated);
++    }
++
++    #[test]
++    fn tagging_only_counts_matching_recordings() {
++        let mut queue: PendingQueue = [Kind::Sync, Kind::Lists, Kind::Pipeline, Kind::Lists, Kind::Check]
++            .into_iter().enumerate().map(|(i, kind)| Pending {
++                ticket: u64::from(PAIRS) - 2 + i as u64, kind,
++                at: std::time::Instant::now(), route: Route::Unassigned,
++            }).collect();
++        for i in 0..5 {
++            assert_eq!(classify(&mut queue, u64::from(PAIRS) - 2 + i, Route::NoWait), i == 1 || i == 3);
++        }
++        queue.pop_front();
++        assert_eq!(queue[0].route, Route::NoWait);
++        assert_eq!(queue[2].route, Route::NoWait);
++        assert_eq!(queue[1].route, Route::Unassigned);
++        assert!(!classify(&mut PendingQueue::default(), 0, Route::Wait));
++    }
++
++    #[test]
++    fn pipeline_labels_remain_unicode_safe() {
++        let a = "ñ".repeat(82);
++        let names = std::collections::BTreeSet::from([a]);
++        assert_eq!(name_of(&names), format!("1 pipeline: {}", "ñ".repeat(60)));
++    }
++
++    #[test]
+     fn a_list_is_named_by_the_pipelines_it_binds() {
+         let mut names = std::collections::BTreeSet::new();
+         assert_eq!(name_of(&names), "no pipeline (copies, clears, barriers)");
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index c8abab78c926f1209121bda19906703d21645a51..ef8af0564b16e7495d8c426f4282202e8c085c97 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -2381,10 +2381,13 @@
+     _alive: Counted,
+     /// The pair of timestamps its run is timed with since its last reset
+     /// (`crate::cardmeter`), or none.
+-    meter: AtomicU32,
++    meter: std::sync::atomic::AtomicU64,
++    /// A closed list keeps its recording ticket through submission. The
++    /// planner knows its route only after the list has been closed.
++    closed_meter: std::sync::atomic::AtomicU64,
+     /// With `crate::cardmeter::pipelines`: the pair of the pipeline bound
+     /// last, open until the next one is bound or the list closes.
+-    pipeline_meter: AtomicU32,
++    pipeline_meter: std::sync::atomic::AtomicU64,
+     /// The texts of the markers `note_op` set, in order (for device-removed
+     /// data without marker texts), with the host GPU range a copy reads.
+     #[cfg(feature = "diagnostics")]
+@@ -7978,8 +7981,9 @@
+                 mesh_bound: std::sync::atomic::AtomicBool::new(false),
+                 rests: std::sync::atomic::AtomicU64::new(0),
+                 _alive: Counted::new(),
+-                meter: AtomicU32::new(meter),
+-                pipeline_meter: AtomicU32::new(u32::MAX),
++                meter: std::sync::atomic::AtomicU64::new(meter),
++                closed_meter: std::sync::atomic::AtomicU64::new(u64::MAX),
++                pipeline_meter: std::sync::atomic::AtomicU64::new(u64::MAX),
+                 #[cfg(feature = "diagnostics")]
+                 notes,
+                 #[cfg(feature = "diagnostics")]
+@@ -10654,7 +10658,8 @@
+         if let Some(probe) = probe {
+             let finished = FINISHED.load(Ordering::Acquire);
+             let carded = card.is_some() || take.is_some();
+-            two_queues::place(probe, this_submission, carded, own.is_some(), runs.len(), finished);
++            let route = two_queues::place(probe, this_submission, carded, own.is_some(), runs.len(), finished);
++            crate::cardmeter::classify_submission(runs.iter().map(|l| l.closed_meter.load(Ordering::Acquire)), route);
+         }
+         // The sends are taken: from here on the references hold what the
+         // copies in the lists put.
+@@ -11458,12 +11463,14 @@
+         if !coming_at_submit() {
+             self.take_coming();
+         }
+-        crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)));
++        crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u64::MAX, Ordering::Relaxed)));
++        let ticket = self.meter.swap(u64::MAX, Ordering::Relaxed);
+         crate::cardmeter::end_named(
+             &self.list,
+-            crate::cardmeter::Span::from_raw(self.meter.swap(u32::MAX, Ordering::Relaxed)),
++            crate::cardmeter::Span::from_raw(ticket),
+             &self.pipelines.lock().unwrap_or_else(|e| e.into_inner()),
+         );
++        self.closed_meter.store(ticket, Ordering::Release);
+         #[cfg(feature = "diagnostics")]
+         if let Some((heap, back)) = self.stamps() {
+             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
+@@ -11714,7 +11721,8 @@
+         // The list is open and empty. One left open was begun when it was reset
+         // before (the commands of that reset are still in it); any other has
+         // lost the timestamp it was begun with.
+-        if !left_open || self.meter.load(Ordering::Relaxed) == u32::MAX {
++        self.closed_meter.store(u64::MAX, Ordering::Release);
++        if !left_open || self.meter.load(Ordering::Relaxed) == u64::MAX {
+             self.meter
+                 .store(crate::cardmeter::begin(&self.list, crate::cardmeter::Kind::Lists).raw(), Ordering::Relaxed);
+         }
+@@ -12423,7 +12431,7 @@
+         }
+         if crate::cardmeter::pipelines() {
+             // The pipeline before it ends here on the card's clock.
+-            crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)));
++        crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u64::MAX, Ordering::Relaxed)));
+             self.pipeline_meter.store(crate::cardmeter::begin_named(&self.list, name).raw(), Ordering::Relaxed);
+         }
+     }
+diff --git a/crates/victory-gpu/src/host/two_queues.rs b/crates/victory-gpu/src/host/two_queues.rs
+index 1a3f78b7610d62996dd0228975108ec66d357446..d60ae4aca0daa4d41a25d0ca7361a99339d66f07 100644
+--- a/crates/victory-gpu/src/host/two_queues.rs
++++ b/crates/victory-gpu/src/host/two_queues.rs
+@@ -393,7 +393,7 @@
+ 
+ /// Places a submission ([`Plan::place`]): `number` as in [`Ask::number`],
+ /// `card` and `steps` as there, `lists` its host lists, `finished` as there.
+-pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: usize, finished: u64) {
++pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: usize, finished: u64) -> crate::cardmeter::Route {
+     let title = probe.title.map(|t| t.0);
+     let ask = Ask {
+         number,
+@@ -435,6 +435,13 @@
+         if placed.engine == Engine::Compute {
+             STATS[COMPUTE_WAITS].fetch_add(1, Relaxed);
+         }
++    }
++    use crate::cardmeter::Route;
++    match (placed.engine, placed.wait, title) {
++        (Engine::Compute, None, _) => Route::NoWait,
++        (Engine::Compute, Some(_), _) => Route::Wait,
++        (Engine::Direct, _, Some(COMPUTE)) => Route::GraphicsOnly,
++        _ => Route::Direct,
+     }
+ }
+ 
+diff --git a/crates/victory-gpu/src/pipeline/known.rs b/crates/victory-gpu/src/pipeline/known.rs
+index d3a8428ba58d6efe36d6ef61aa82139876c15224..5439ae5ace4f10dc51dbad455ae88316ed92115f 100644
+--- a/crates/victory-gpu/src/pipeline/known.rs
++++ b/crates/victory-gpu/src/pipeline/known.rs
+@@ -530,6 +530,59 @@
+     super::library::save(true);
+ }
+ 
++/// Called by an isolated launcher process only. A usable library and at least
++/// one real matching translation justify starting incrementally. Exact
++/// descriptor and shader keys are still checked for every request in play.
++pub fn startup_cache_ready(shaders: PathBuf) -> bool {
++    let dir = shaders.with_file_name("pipelines");
++    let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return false };
++    use_library(shaders);
++    if !super::library::accepts_saved_library() { return false }
++    cached_sample(BufReader::new(file), crate::shader_cache::compatible_translation)
++}
++
++fn cached_sample(mut book: impl Read, hit: impl Fn(&[u8]) -> bool) -> bool {
++    // Bounded reads even on a torn/malformed book. This is a compatibility
++    // sample, never a statement that all shaders have been translated.
++    let mut budget = 4usize << 20;
++    let mut bytes = Vec::new();
++    for _ in 0..16 {
++        let mut header = [0u8; 37];
++        if book.read_exact(&mut header).is_err() { break }
++        let len = u32::from_le_bytes(header[33..37].try_into().unwrap()) as usize;
++        if len == 0 || len > budget { break }
++        budget -= len;
++        bytes.resize(len, 0);
++        if book.read_exact(&mut bytes).is_err() { break }
++        if blake3::hash(&bytes).as_bytes() == &header[1..33] && hit(&bytes) { return true }
++    }
++    false
++}
++
++#[cfg(test)]
++mod startup_cache_tests {
++    use super::cached_sample;
++    fn record(data: &[u8]) -> Vec<u8> {
++        [&[0u8][..], blake3::hash(data).as_bytes(), &(data.len() as u32).to_le_bytes(), data].concat()
++    }
++    #[test]
++    fn usable_translation_with_missing_neighbour() {
++        let book = [record(b"new"),record(b"known")].concat();
++        assert!(cached_sample(&book[..], |b| b == b"known"));
++        assert!(!cached_sample(&book[..], |_| false));
++    }
++    #[test]
++    fn no_false_hit_on_damaged_or_oversized_input() {
++        let mut book = record(b"shader");
++        assert!(!cached_sample(&book[..39], |_| true));
++        book[1] ^= 1;
++        assert!(!cached_sample(&book[..], |_| true));
++        book[33..37].fill(255);
++        assert!(!cached_sample(&book[..], |_| true));
++        assert!(!cached_sample(&[][..], |_| true));
++    }
++}
++
+ /// Makes the host pipelines of those of `which` (numbers in the file) and
+ /// lets each go again: the driver's cache on disk keeps them. `each` is told
+ /// the number before, and what came of it after: milliseconds and whether
+diff --git a/crates/victory-gpu/src/pipeline/library.rs b/crates/victory-gpu/src/pipeline/library.rs
+index 75e2d366f7ef44af2fdd58b854dd9c36da82702e..704259b9c5f4f17ed3f3379e27c774e2cf143667 100644
+--- a/crates/victory-gpu/src/pipeline/library.rs
++++ b/crates/victory-gpu/src/pipeline/library.rs
+@@ -786,6 +786,12 @@
+ /// open it.
+ pub(crate) fn warm() -> bool {
+     OPENED.load(Ordering::Relaxed) == 2
++}
++
++/// In the short-lived launcher check, let the actual D3D12 device decide
++/// whether these bytes are usable. Never save an empty fallback here.
++pub(super) fn accepts_saved_library() -> bool {
++    !never_load() && library().is_some_and(|lib| lib.warm)
+ }
+ 
+ /// `VICTORY_LIBRARY_SHARDS=n` (2 to 16): loads spread over `n` host
+diff --git a/crates/victory-gpu/src/shader_cache.rs b/crates/victory-gpu/src/shader_cache.rs
+index dee793219ce27d3ec9a81bba35451b615923ba99..3311d5a17f84900f5f0d3c695f7e7dafd2245221 100644
+--- a/crates/victory-gpu/src/shader_cache.rs
++++ b/crates/victory-gpu/src/shader_cache.rs
+@@ -426,6 +426,21 @@
+         *self.produced.lock().unwrap_or_else(|e| e.into_inner()) = Some(shader);
+         Ok(encoded)
+     }
++}
++
++/// Read-only test of the current translator, options and device key.
++/// Do not run the converter or grant a hit for a corrupt file.
++pub(crate) fn compatible_translation(container: &[u8]) -> bool {
++    let Some(cache) = CACHE.get() else { return false };
++    let input = [&build()[..], container].concat();
++    let converter = Translate {
++        translate: |_: &[u8]| Err("read-only cache check".to_owned()),
++        produced: Mutex::new(None),
++    };
++    let path = cache.path_for(&CacheKey::new(&converter, &input));
++    std::fs::read(path).ok().and_then(|bytes| decode(&bytes)).is_some_and(|s| {
++        victory_shader::emit::sampled_marks_on() || !s.root_uavs.contains(&victory_shader::emit::SLOT_SAMPLED)
++    })
+ }
+ 
+ fn cached(
+diff --git a/crates/victory-hle/src/modules/dstorage.rs b/crates/victory-hle/src/modules/dstorage.rs
+index 20fc1ede4fe66dd8c62e2a667cd101a0d5cf228d..5dfc83d189ba7f6745fb52bb00c36b015907c1cc 100644
+--- a/crates/victory-hle/src/modules/dstorage.rs
++++ b/crates/victory-hle/src/modules/dstorage.rs
+@@ -433,6 +433,8 @@
+ }
+ 
+ mod native_dstorage;
++mod ranges;
++mod resident;
+ 
+ /// How files are read (`VICTORY_DSTORAGE_IO`).
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -448,6 +450,10 @@
+     Direct,
+     /// `windows`: experimental PC DirectStorage, with Win32 fallback.
+     Windows,
++    /// `ranges`: worker handles and a bounded cache of successfully read archive chunks.
++    Ranges,
++    /// Share exact in-flight reads and retain a bounded, recently used set of archive chunks.
++    Resident,
+ }
+ 
+ impl Io {
+@@ -460,6 +466,8 @@
+                 Ok("overlapped") => Io::Overlapped,
+                 Ok("direct") => Io::Direct,
+                 Ok("windows") => Io::Windows,
++                Ok("ranges") => Io::Ranges,
++                Ok("resident") => Io::Resident,
+                 _ => Io::DEFAULT,
+             };
+             tracing::info!(?io, "dstorage: how files are read (VICTORY_DSTORAGE_IO)");
+@@ -476,6 +484,8 @@
+     first: std::fs::File,
+     others: Box<[OnceLock<Option<std::fs::File>>]>,
+     io: Io,
++    // The first handle denies writing for its lifetime. A later open gets a fresh cache identity.
++    archive_open: Option<u64>,
+     native: OnceLock<Option<native_dstorage::NativeFile>>,
+ }
+ 
+@@ -485,14 +495,20 @@
+         let others = match io {
+             Io::One => 0,
+             Io::Overlapped => 1,
+-            Io::Handles | Io::Direct | Io::Windows => workers,
++            Io::Handles | Io::Direct | Io::Windows | Io::Ranges | Io::Resident => workers,
+         };
+-        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io, native: OnceLock::new() }
++        let archive_open = matches!(io, Io::Ranges | Io::Resident).then(ranges::new_open);
++        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io, archive_open, native: OnceLock::new() }
+     }
+ 
+     #[cfg(test)]
+     fn open_for_test(path: &str, io: Io) -> Files {
+-        Files::new(std::fs::File::open(path).unwrap(), io)
++        use std::os::windows::fs::OpenOptionsExt;
++        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
++        let mut open = std::fs::OpenOptions::new();
++        open.read(true);
++        if matches!(io, Io::Ranges | Io::Resident) { open.share_mode(FILE_SHARE_READ); }
++        Files::new(open.open(path).unwrap(), io)
+     }
+ 
+     /// Only Vec-owned host staging may be passed to the native bridge.
+@@ -581,7 +597,7 @@
+     fn read_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
+         let flags = match self.io {
+-            Io::One | Io::Handles | Io::Windows => 0,
++            Io::One | Io::Handles | Io::Windows | Io::Ranges | Io::Resident => 0,
+             Io::Overlapped => FILE_FLAG_OVERLAPPED,
+             Io::Direct => FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING,
+         };
+@@ -2532,14 +2548,39 @@
+ /// A compressed request's source: borrowed from memory, or read from the
+ /// file.
+ fn read_source(request: &Request) -> Result<Held, HRESULT> {
++    if request.source.is_null() {
++        return Err(E_INVALIDARG);
++    }
+     let size = request.source_size as usize;
+     if request.options & MEMORY_SOURCE != 0 {
+         // SAFETY: the title's source holds `size` bytes until completion.
+         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
+         return Ok(Held::Borrowed(bytes));
+     }
++    // SAFETY: execute has checked the source; a queued file request holds our file object live.
++    let file = unsafe { &*request.source.cast::<Instance<File>>() };
++    let files = &file.state.files;
++    if files.io == Io::Resident {
++        if let Some(key) = files.archive_open.and_then(|id| resident::Key::new(id, request.offset, size)) {
++            let (bytes, reused) = resident::cache().read(key, || {
++                let mut input = vec![0; size];
++                read_into_owned(request, &mut input)?;
++                Ok(input)
++            })?;
++            return Ok(Held::Resident(bytes, reused));
++        }
++    }
++    let key = if files.io == Io::Ranges {
++        files.archive_open.and_then(|id| ranges::Key::new(id, request.offset, size))
++    } else { None };
++    if let Some(bytes) = key.and_then(|k| ranges::cache().get(k)) {
++        return Ok(Held::Shared(bytes));
++    }
+     let mut bytes = Scratch::zeroed(size);
+     read_into_owned(request, &mut bytes.bytes)?;
++    if let Some(key) = key {
++        ranges::cache().insert(key, &bytes);
++    }
+     Ok(Held::Scratch(bytes))
+ }
+ 
+@@ -2547,6 +2588,8 @@
+ enum Held {
+     Borrowed(&'static [u8]),
+     Scratch(Scratch),
++    Shared(std::sync::Arc<[u8]>),
++    Resident(std::sync::Arc<Vec<u8>>, #[cfg_attr(not(test), allow(dead_code))] bool),
+ }
+ 
+ impl std::ops::Deref for Held {
+@@ -2555,6 +2598,8 @@
+         match self {
+             Held::Borrowed(bytes) => bytes,
+             Held::Scratch(bytes) => bytes,
++            Held::Shared(bytes) => bytes,
++            Held::Resident(bytes, _) => bytes,
+         }
+     }
+ }
+@@ -2986,6 +3031,8 @@
+ 
+ #[cfg(test)]
+ mod tests {
++    include!("dstorage/range_replay.rs");
++
+     use std::os::windows::ffi::OsStrExt;
+     use std::time::{Duration, Instant};
+ 
+diff --git a/crates/victory-hle/src/modules/dstorage/range_replay.rs b/crates/victory-hle/src/modules/dstorage/range_replay.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..278f528a73e96c3906ccbc419875763a066e17e3
+--- /dev/null
++++ b/crates/victory-hle/src/modules/dstorage/range_replay.rs
+@@ -0,0 +1,107 @@
++// Included inside the DirectStorage tests to exercise the same factory, queue and file reader as gameplay.
++#[test]
++fn cached_archive_chunks_keep_their_bytes_and_ordered_status() {
++    check_cached_queue(Io::Ranges);
++}
++
++#[test]
++fn resident_archive_chunks_keep_their_bytes_and_ordered_status() {
++    check_cached_queue(Io::Resident);
++}
++
++fn check_cached_queue(mode: Io) {
++    let dir = tempfile::tempdir().unwrap();
++    let path = dir.path().join("cache-test.bin");
++    let plain = b"read the same chunk twice through the queue";
++    let packed = compress_zlib(plain);
++    std::fs::write(&path, &packed).unwrap();
++    let f = File {
++        files: Files::open_for_test(path.to_str().unwrap(), mode),
++        name: "cache-test.bin".into(),
++        path: Vec::new(),
++    };
++    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), f).cast();
++    let queue = new_queue(0);
++    let status = status_array(2);
++    let mut first = [0xcc; 64];
++    let mut again = [0xcc; 64];
++    let a = request(ZLIB, first.as_mut_ptr().cast(), first.len(), file, 0, packed.len());
++    let b = request(ZLIB, again.as_mut_ptr().cast(), again.len(), file, 0, packed.len());
++    enqueue(queue, &a);
++    enqueue_status(queue, status, 0);
++    void(queue, 0x30);
++    assert_eq!(wait(status, 0), S_OK);
++    assert_eq!(&first[..plain.len()], plain);
++    assert!(first[plain.len()..].iter().all(|&v| v == 0xcc));
++    assert!(matches!(read_source(&b), Ok(Held::Shared(_) | Held::Resident(_, true))));
++    enqueue(queue, &b);
++    enqueue_status(queue, status, 1);
++    void(queue, 0x30);
++    assert_eq!(wait(status, 1), S_OK);
++    assert_eq!(first, again);
++    // A different length must still attempt the real read and report EOF.
++    let invalid = request(ZLIB, again.as_mut_ptr().cast(), again.len(), file, 0, packed.len() + 1);
++    let bad = status_array(1);
++    enqueue(queue, &invalid);
++    enqueue_status(queue, bad, 0);
++    void(queue, 0x30);
++    assert_eq!(wait(bad, 0), END_OF_FILE);
++}
++
++#[test]
++#[ignore = "local capture replay; needs VICTORY_REPLAY_ARCHIVES, VICTORY_REPLAY_RANGES and VICTORY_REPLAY_GAME"]
++fn replay_captured_archive_reads() {
++    use std::io::BufRead;
++    use std::os::windows::fs::FileExt;
++
++    let game = std::fs::canonicalize(std::env::var_os("VICTORY_REPLAY_GAME").unwrap()).unwrap();
++    let list = std::fs::read_to_string(std::env::var_os("VICTORY_REPLAY_ARCHIVES").unwrap()).unwrap();
++    let mut files = Vec::new();
++    for line in list.lines() {
++        let path = game.join(line).canonicalize().unwrap();
++        assert!(path.starts_with(&game) && path.is_file());
++        let object = open(&path);
++        files.push((object, std::fs::File::open(path).unwrap()));
++    }
++    let rows = std::io::BufReader::new(std::fs::File::open(std::env::var_os("VICTORY_REPLAY_RANGES").unwrap()).unwrap())
++        .lines().map(|l| {
++            let line = l.unwrap();
++            let fields: Vec<u64> = line.split('\t').map(|s| s.parse().unwrap()).collect();
++            assert_eq!(fields.len(), 5);
++            (fields[0] as usize, fields[1], fields[2] as usize, fields[3], fields[4] as usize)
++        }).collect::<Vec<_>>();
++    let checking = std::env::var_os("VICTORY_REPLAY_COMPARE").is_some();
++    let mut expected = Vec::new();
++    let mut totals = [[0u64; 4]; 2];
++    let start = std::time::Instant::now();
++    for (index, &(id, offset, size, options, city)) in rows.iter().enumerate() {
++        let (object, reference) = &files[id];
++        let mut destination = 0u8; // read_source only needs the source fields.
++        let r = request(options, (&mut destination as *mut u8).cast(), size, *object, offset, size);
++        let bytes = if options & (ZLIB | BCPACK) != 0 {
++            read_source(&r).unwrap()
++        } else {
++            let mut raw = Scratch::zeroed(size);
++            read_into(&r, &mut raw.bytes).unwrap();
++            Held::Scratch(raw)
++        };
++        if checking {
++            expected.resize(size, 0);
++            let mut done = 0;
++            while done < size {
++                let count = reference.seek_read(&mut expected[done..], offset + done as u64).unwrap();
++                assert_ne!(count, 0, "reference ended at request {index}");
++                done += count;
++            }
++            assert!(*bytes == expected[..], "byte mismatch at request {index}");
++        }
++        let phase = &mut totals[city];
++        phase[0] += 1;
++        phase[1] += size as u64;
++        if matches!(bytes, Held::Shared(_) | Held::Resident(_, true)) { phase[2] += 1; phase[3] += size as u64; }
++        std::hint::black_box(&*bytes);
++    }
++    println!("ARCHIVE_REPLAY compare={checking} elapsed_ms={:.3} early={:?} city={:?}",
++        start.elapsed().as_secs_f64() * 1000.0, totals[0], totals[1]);
++    println!("ARCHIVE_RESIDENT payload_bytes={}", super::resident::cache().resident_bytes());
++}
+diff --git a/crates/victory-hle/src/modules/dstorage/ranges.rs b/crates/victory-hle/src/modules/dstorage/ranges.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6be4bdb328f7210ad7569e5294c6ea0726c272a4
+--- /dev/null
++++ b/crates/victory-hle/src/modules/dstorage/ranges.rs
+@@ -0,0 +1,138 @@
++//! Recently read, complete compressed file ranges. The caller holds a read-only,
++//! write-denying archive handle. Each open has its own identity, even for the same path.
++use std::hash::{DefaultHasher, Hash, Hasher};
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::{Arc, Mutex, OnceLock};
++
++// Four-way sets grouped by payload size. A flood of 64 KiB reads cannot evict
++// the small chunks. Resident payload is bounded at 32 MiB for the whole process.
++const WAYS: usize = 4;
++const CLASSES: [(usize, usize); 4] = [(1024, 2048), (4096, 512), (16384, 128), (65536, 32)];
++const SET_COUNT: usize = 2048 + 512 + 128 + 32;
++
++#[derive(Clone, Copy, PartialEq, Eq, Hash)]
++pub(super) struct Key {
++    open: u64,
++    offset: u64,
++    size: usize,
++}
++
++pub(super) fn new_open() -> u64 {
++    static NEXT: AtomicU64 = AtomicU64::new(1);
++    NEXT.fetch_add(1, Relaxed)
++}
++
++impl Key {
++    pub(super) fn new(open: u64, offset: u64, size: usize) -> Option<Self> {
++        (size != 0 && size <= CLASSES[3].0).then_some(Self { open, offset, size })
++    }
++
++    fn set(self) -> usize {
++        let mut h = DefaultHasher::new();
++        self.hash(&mut h);
++        let hash = h.finish() as usize;
++        let mut start = 0;
++        for (size, count) in CLASSES {
++            if self.size <= size {
++                return start + (hash & (count - 1));
++            }
++            start += count;
++        }
++        unreachable!("oversized reads are not admitted")
++    }
++}
++
++struct Entry {
++    key: Key,
++    bytes: Arc<[u8]>,
++}
++
++pub(super) struct Cache {
++    // Each set is ordered from least to most recently used. No I/O or decoding under the lock.
++    sets: Box<[Mutex<Vec<Entry>>]>,
++    lookups: AtomicU64,
++    hits: AtomicU64,
++    bytes_saved: AtomicU64,
++}
++
++impl Cache {
++    fn new() -> Self {
++        Self {
++            sets: (0..SET_COUNT).map(|_| Mutex::new(Vec::new())).collect(),
++            lookups: AtomicU64::new(0),
++            hits: AtomicU64::new(0),
++            bytes_saved: AtomicU64::new(0),
++        }
++    }
++
++    pub(super) fn get(&self, key: Key) -> Option<Arc<[u8]>> {
++        let mut set = self.sets[key.set()].lock().unwrap_or_else(|e| e.into_inner());
++        let value = set.iter().position(|e| e.key == key).map(|index| {
++            let hit = set.remove(index);
++            let bytes = Arc::clone(&hit.bytes);
++            set.push(hit);
++            bytes
++        });
++        drop(set);
++        if value.is_some() {
++            self.hits.fetch_add(1, Relaxed);
++            self.bytes_saved.fetch_add(key.size as u64, Relaxed);
++        }
++        let lookups = self.lookups.fetch_add(1, Relaxed) + 1;
++        if lookups.is_multiple_of(2048) {
++            tracing::info!(lookups, hits = self.hits.load(Relaxed), bytes_saved = self.bytes_saved.load(Relaxed),
++                "dstorage: completed file ranges reused");
++        }
++        value
++    }
++
++    pub(super) fn insert(&self, key: Key, bytes: &[u8]) {
++        debug_assert_eq!(key.size, bytes.len());
++        let copy = Arc::from(bytes);
++        let mut set = self.sets[key.set()].lock().unwrap_or_else(|e| e.into_inner());
++        if set.iter().any(|e| e.key == key) {
++            return;  // A different worker finished the same range first.
++        }
++        if set.len() == WAYS {
++            set.remove(0);
++        }
++        set.push(Entry { key, bytes: copy });
++    }
++}
++
++pub(super) fn cache() -> &'static Cache {
++    static CACHE: OnceLock<Cache> = OnceLock::new();
++    CACHE.get_or_init(Cache::new)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn range_keys_distinguish_length_offset_and_each_open() {
++        let c = Cache::new();
++        let open = new_open();
++        let k = Key::new(open, 1024, 3).unwrap();
++        c.insert(k, b"abc");
++        assert_eq!(&*c.get(k).unwrap(), b"abc");
++        for other in [Key::new(open, 1025, 3), Key::new(open, 1024, 2), Key::new(new_open(), 1024, 3)] {
++            assert!(c.get(other.unwrap()).is_none());
++        }
++        assert!(Key::new(open, 0, 65537).is_none());
++        assert!(Key::new(open, 0, 0).is_none());
++        assert_eq!(CLASSES.iter().map(|(bytes, sets)| bytes * sets * WAYS).sum::<usize>(), 32 << 20);
++    }
++
++    #[test]
++    fn an_inflight_reader_keeps_its_bytes_when_a_set_evicts_them() {
++        let c = Cache::new();
++        let first = Key::new(new_open(), 0, 1).unwrap();
++        c.insert(first, b"a");
++        let reader = c.get(first).unwrap();
++        let collisions = (1..).map(|offset| Key { offset, ..first }).filter(|k| k.set() == first.set()).take(WAYS);
++        for k in collisions { c.insert(k, b"b"); }
++        assert!(c.get(first).is_none());
++        assert_eq!(&*reader, b"a");
++    }
++}
+diff --git a/crates/victory-hle/src/modules/dstorage/resident.rs b/crates/victory-hle/src/modules/dstorage/resident.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..db2a5cc049d7987f5914a2e335ae7f627b793e63
+--- /dev/null
++++ b/crates/victory-hle/src/modules/dstorage/resident.rs
+@@ -0,0 +1,377 @@
++//! Compressed archive input shared across overlapping and recently completed reads.
++//! No archive I/O is performed while a shard lock is held.
++use std::collections::{HashMap, VecDeque};
++use std::hash::{DefaultHasher, Hash, Hasher};
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::{Arc, Mutex, OnceLock};
++
++const SHARDS: usize = 16;
++const DEFAULT_MIB: usize = 32;
++const MAX_ENTRIES: usize = 2048;
++const LARGE_MIB: usize = 4096;
++const LARGE_SHARD_BYTES: usize = (LARGE_MIB / SHARDS) << 20;
++const LARGE_ENTRIES: usize = MAX_ENTRIES * (LARGE_MIB / 128);
++const MAX_RANGE: usize = 1 << 20;
++const SMALL_RANGE: usize = 4096;
++
++fn budget_mib(setting: Option<&str>) -> usize {
++    match setting.map(str::trim) {
++        None | Some("") | Some("32") => DEFAULT_MIB,
++        Some("128") => 128,
++        Some("4096") => LARGE_MIB,
++        Some(_) => {
++            tracing::warn!("dstorage: invalid VICTORY_DSTORAGE_RESIDENT_MIB; using 32 MiB (supported: 32, 128 or 4096)");
++            DEFAULT_MIB
++        }
++    }
++}
++
++#[derive(Clone, Copy, Eq, Hash, PartialEq)]
++pub(super) struct Key {
++    open: u64,
++    offset: u64,
++    size: usize,
++}
++
++impl Key {
++    pub(super) fn new(open: u64, offset: u64, size: usize) -> Option<Self> {
++        (size != 0 && size <= MAX_RANGE).then_some(Self { open, offset, size })
++    }
++
++    fn shard(self) -> usize {
++        let mut hash = DefaultHasher::new();
++        self.hash(&mut hash);
++        hash.finish() as usize % SHARDS
++    }
++}
++
++type Bytes = Arc<Vec<u8>>;
++type Outcome = Result<Bytes, i32>;
++type Pending = Arc<Mutex<Option<Outcome>>>;
++
++struct Entry {
++    bytes: Bytes,
++    chances: u8,
++}
++
++#[derive(Default)]
++struct Shard {
++    ready: HashMap<Key, Entry>,
++    queue: VecDeque<Key>,
++    small: VecDeque<Key>,
++    small_bytes: usize,
++    pending: HashMap<Key, Pending>,
++    bytes: usize,
++}
++
++impl Shard {
++    fn insert(&mut self, key: Key, bytes: Bytes, limit: usize, reserve: usize) {
++        // Keep small reads from being swept out by a burst of large reads.
++        // Both queues can borrow the other's unused space within the same cap.
++        let small = reserve != 0 && key.size <= SMALL_RANGE;
++        let incoming_small = if small { key.size } else { 0 };
++        // Preserve the entry density of the 128 MiB profile. Containers grow on demand.
++        let entry_limit = if limit == LARGE_SHARD_BYTES { LARGE_ENTRIES } else { MAX_ENTRIES };
++        while self.bytes + key.size > limit || self.ready.len() >= entry_limit {
++            let trim_small = self.queue.is_empty()
++                || (!self.small.is_empty() && self.small_bytes + incoming_small > reserve);
++            let queue = if trim_small { &mut self.small } else { &mut self.queue };
++            let oldest = queue.pop_front().expect("resident entry missing");
++            let age = self.ready.get_mut(&oldest).expect("resident key missing");
++            if age.chances > 0 {
++                age.chances -= 1;
++                queue.push_back(oldest);
++            } else {
++                self.ready.remove(&oldest);
++                self.bytes -= oldest.size;
++                if trim_small {
++                    self.small_bytes -= oldest.size;
++                }
++            }
++        }
++        self.bytes += key.size;
++        self.ready.insert(key, Entry { bytes, chances: 0 });
++        if small {
++            self.small_bytes += key.size;
++            self.small.push_back(key);
++        } else {
++            self.queue.push_back(key);
++        }
++    }
++}
++
++pub(super) struct Cache {
++    shards: [Mutex<Shard>; SHARDS],
++    shard_bytes: usize,
++    small_reserve: usize,
++    requests: AtomicU64,
++    hits: AtomicU64,
++    joined: AtomicU64,
++    saved: AtomicU64,
++}
++
++impl Default for Cache {
++    fn default() -> Self {
++        Self::new(DEFAULT_MIB)
++    }
++}
++
++impl Cache {
++    fn new(budget_mib: usize) -> Self {
++        Self {
++            shards: Default::default(),
++            shard_bytes: (budget_mib / SHARDS) << 20,
++            small_reserve: 0,
++            requests: AtomicU64::new(0),
++            hits: AtomicU64::new(0),
++            joined: AtomicU64::new(0),
++            saved: AtomicU64::new(0),
++        }
++    }
++
++    fn with_small_reserve(mut self) -> Self {
++        // A soft 24 MiB target across sixteen shards at the 128 MiB setting.
++        // The larger payload pool keeps the same 24 MiB protection for small reads.
++        self.small_reserve = (self.shard_bytes * 3 / 16).min((24 << 20) / SHARDS);
++        self
++    }
++
++    pub(super) fn read(&self, key: Key, load: impl FnOnce() -> Result<Vec<u8>, i32>) -> Result<(Bytes, bool), i32> {
++        let shard = &self.shards[key.shard()];
++        let pending = {
++            let mut state = shard.lock().unwrap_or_else(|e| e.into_inner());
++            if let Some(hit) = state.ready.get_mut(&key) {
++                hit.chances = if self.small_reserve == 0 { 1 } else { 2 };
++                let bytes = Arc::clone(&hit.bytes);
++                drop(state);
++                self.record(true, false, key.size);
++                return Ok((bytes, true));
++            }
++            Arc::clone(state.pending.entry(key).or_default())
++        };
++
++        // Only requests for these exact bytes can wait on this mutex. After an
++        // unsuccessful read, followers see its error and a later request can retry.
++        let mut slot = pending.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some(done) = slot.as_ref() {
++            let bytes = done.clone()?;
++            drop(slot);
++            self.record(true, true, key.size);
++            return Ok((bytes, true));
++        }
++        let result = load().map(Arc::new);
++        let mut state = shard.lock().unwrap_or_else(|e| e.into_inner());
++        state.pending.remove(&key);
++        if let Ok(bytes) = &result {
++            debug_assert_eq!(key.size, bytes.len());
++            state.insert(key, Arc::clone(bytes), self.shard_bytes, self.small_reserve);
++        }
++        *slot = Some(result.clone());
++        drop(state);
++        drop(slot);
++        self.record(false, false, key.size);
++        result.map(|bytes| (bytes, false))
++    }
++
++    // Sample one shard at a time after releasing the reader's locks.
++    pub(super) fn resident_bytes(&self) -> u64 {
++        self.shards.iter().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).bytes as u64).sum()
++    }
++
++    fn record(&self, hit: bool, joined: bool, size: usize) {
++        if hit {
++            self.hits.fetch_add(1, Relaxed);
++            self.saved.fetch_add(size as u64, Relaxed);
++            if joined { self.joined.fetch_add(1, Relaxed); }
++        }
++        let requests = self.requests.fetch_add(1, Relaxed) + 1;
++        if requests.is_multiple_of(2048) {
++            tracing::info!(requests, hits = self.hits.load(Relaxed), joined = self.joined.load(Relaxed),
++                           bytes_saved = self.saved.load(Relaxed), payload_bytes = self.resident_bytes(),
++                           "dstorage: resident archive chunks");
++        }
++    }
++}
++
++pub(super) fn cache() -> &'static Cache {
++    static CACHE: OnceLock<Cache> = OnceLock::new();
++    CACHE.get_or_init(|| {
++        let setting = std::env::var("VICTORY_DSTORAGE_RESIDENT_MIB").ok();
++        let budget_mib = budget_mib(setting.as_deref());
++        let mut cache = Cache::new(budget_mib);
++        if std::env::var_os("VICTORY_DSTORAGE_SMALL_RESERVE").is_some_and(|v| v == "1") {
++            cache = cache.with_small_reserve();
++        }
++        tracing::info!(budget_mib, shards = SHARDS, max_range_bytes = MAX_RANGE,
++                       small_reserve_bytes = cache.small_reserve * SHARDS,
++                       shard_limit_bytes = cache.shard_bytes,
++                       "dstorage: resident archive cache initialized");
++        cache
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::{Barrier, mpsc};
++    use std::time::Duration;
++
++    #[test]
++    fn concurrent_requests_share_one_file_read_and_can_retry_failure() {
++        let c = Cache::default();
++        let start = Barrier::new(6);
++        let loads = AtomicU64::new(0);
++        let k = Key::new(1, 37, 4).unwrap();
++        std::thread::scope(|scope| {
++            for _ in 0..6 {
++                scope.spawn(|| {
++                    start.wait();
++                    let (data, _) = c.read(k, || {
++                        loads.fetch_add(1, Relaxed);
++                        std::thread::sleep(Duration::from_millis(20));
++                        Ok(b"city".to_vec())
++                    }).unwrap();
++                    assert_eq!(data.as_slice(), b"city");
++                });
++            }
++        });
++        assert_eq!(loads.load(Relaxed), 1);
++        assert_eq!(c.hits.load(Relaxed), 5);
++        let other = Key::new(2, 37, 4).unwrap();
++        assert_eq!(c.read(other, || Err(-7)).unwrap_err(), -7);
++        assert_eq!(c.read(other, || Ok(b"road".to_vec())).unwrap().0.as_slice(), b"road");
++    }
++
++    #[test]
++    fn another_chunk_in_the_same_shard_can_complete_while_one_is_reading() {
++        let c = Cache::default();
++        let a = Key::new(1, 0, 1).unwrap();
++        let b = (1..).map(|offset| Key {offset, ..a}).find(|v| v.shard() == a.shard()).unwrap();
++        let (started, wait) = mpsc::channel();
++        let (finish, until) = mpsc::channel();
++        std::thread::scope(|scope| {
++            scope.spawn(|| {
++                c.read(a, move || {
++                    started.send(()).unwrap();
++                    until.recv_timeout(Duration::from_secs(5)).unwrap();
++                    Ok(vec![1])
++                }).unwrap();
++            });
++            wait.recv_timeout(Duration::from_secs(5)).unwrap();
++            assert_eq!(c.read(b, || Ok(vec![2])).unwrap().0.as_slice(), &[2]);
++            finish.send(()).unwrap();
++        });
++    }
++
++    #[test]
++    fn budget_setting_accepts_32_128_or_4096_mib_and_defaults_to_32() {
++        for setting in [None, Some(""), Some("32"), Some("64"), Some("-1"), Some("0"), Some("129"), Some("4097"), Some("invalid")] {
++            assert_eq!(budget_mib(setting), 32);
++        }
++        assert_eq!(budget_mib(Some(" 128 ")), 128);
++        assert_eq!(budget_mib(Some(" 4096 ")), 4096);
++        assert_eq!(Cache::default().shard_bytes * SHARDS, 32 << 20);
++    }
++
++    #[test]
++    fn four_gib_is_lazy_and_holds_the_full_payload_without_wrapping() {
++        let c = Cache::new(budget_mib(Some("4096"))).with_small_reserve();
++        assert_eq!(c.shard_bytes, 256 << 20);
++        assert_eq!(c.small_reserve * SHARDS, 24 << 20);
++        assert_eq!(c.resident_bytes(), 0);
++        // Shared backing exercises the 4 GiB accounting boundary on a low-memory test host.
++        let bytes = Arc::new(vec![0; MAX_RANGE]);
++        for shard in &c.shards {
++            let mut s = shard.lock().unwrap();
++            for offset in 0..257 {
++                s.insert(Key::new(1, offset, MAX_RANGE).unwrap(), Arc::clone(&bytes), c.shard_bytes, c.small_reserve);
++            }
++            assert!(!s.ready.contains_key(&Key::new(1, 0, MAX_RANGE).unwrap()));
++            assert_eq!(s.ready.len(), 256);
++        }
++        assert_eq!(c.resident_bytes(), 1u64 << 32);
++    }
++
++    #[test]
++    fn four_gib_supports_many_small_entries_but_bounds_metadata() {
++        let mut s = Shard::default();
++        let data = Arc::new(vec![1; 1]);
++        for offset in 0..=LARGE_ENTRIES as u64 {
++            s.insert(Key::new(1, offset, 1).unwrap(), Arc::clone(&data), LARGE_SHARD_BYTES, 0);
++        }
++        assert_eq!(s.ready.len(), 65_536);
++        assert_eq!(s.bytes, 65_536);
++        assert!(!s.ready.contains_key(&Key::new(1, 0, 1).unwrap()));
++    }
++
++    #[test]
++    fn small_ranges_survive_large_bursts_and_both_queues_can_borrow() {
++        let cache = Cache::new(128).with_small_reserve();
++        assert_eq!(cache.small_reserve * SHARDS, 24 << 20);
++        let mut shard = Shard::default();
++        let limit = 8 * SMALL_RANGE;
++        let reserve = 2 * SMALL_RANGE;
++        let small = Key::new(1, 0, SMALL_RANGE).unwrap();
++        let insert = |s: &mut Shard, k: Key| {
++            s.insert(k, Arc::new(vec![0; k.size]), limit, reserve);
++            assert!(s.bytes <= limit);
++            assert_eq!(s.small_bytes, s.small.iter().map(|k| k.size).sum::<usize>());
++            assert_eq!(s.bytes, s.ready.keys().map(|k| k.size).sum::<usize>());
++        };
++        insert(&mut shard, small);
++        for offset in 1..10 {
++            insert(&mut shard, Key::new(1, offset, 7 * SMALL_RANGE).unwrap());
++            assert!(shard.ready.contains_key(&small));
++        }
++        // A full-size request can take all the space, then tiny reads can take it back.
++        insert(&mut shard, Key::new(1, 10, limit).unwrap());
++        assert_eq!(shard.small_bytes, 0);
++        for offset in 11..24 {
++            insert(&mut shard, Key { offset, ..small });
++        }
++        assert_eq!(shard.small_bytes, limit);
++        assert!(shard.queue.is_empty());
++    }
++
++    #[test]
++    fn small_reserve_keeps_the_entry_limit_and_open_identity() {
++        let c = Cache::new(128).with_small_reserve();
++        let key = Key::new(1, 0, 1).unwrap();
++        for k in (0..).map(|offset| Key { offset, ..key })
++            .filter(|k| k.shard() == key.shard()).take(MAX_ENTRIES + 1)
++        {
++            c.read(k, || Ok(vec![1])).unwrap();
++        }
++        assert_eq!(c.shards[key.shard()].lock().unwrap().ready.len(), MAX_ENTRIES);
++        assert!(!c.read(key, || Ok(vec![2])).unwrap().1);
++        assert_eq!(&**c.read(key, || panic!("read twice")).unwrap().0, &[2]);
++        let other = Key { open: 2, ..key };
++        assert_eq!(&**c.read(other, || Ok(vec![3])).unwrap().0, &[3]);
++    }
++
++    #[test]
++    fn evicted_chunks_can_be_reloaded_without_invalidating_a_worker() {
++        for budget in [32, 128] {
++            let c = Cache::new(budget);
++            let limit = (budget << 20) / SHARDS;
++            assert_eq!(c.shard_bytes, limit);
++            let a = Key::new(5, 0, MAX_RANGE).unwrap();
++            let held = c.read(a, || Ok(vec![1; MAX_RANGE])).unwrap().0;
++            let mut same = (1..).map(|offset| Key { offset, ..a }).filter(|v| v.shard() == a.shard());
++            for k in same.by_ref().take(limit / MAX_RANGE - 1) {
++                c.read(k, || Ok(vec![2; MAX_RANGE])).unwrap();
++            }
++            {
++                let shard = c.shards[a.shard()].lock().unwrap();
++                assert_eq!(shard.bytes, limit);
++                assert!(shard.ready.contains_key(&a));
++            }
++            c.read(same.next().unwrap(), || Ok(vec![2; MAX_RANGE])).unwrap();
++            assert!(!c.read(a, || Ok(vec![3; MAX_RANGE])).unwrap().1);
++            assert_eq!(c.shards[a.shard()].lock().unwrap().bytes, limit);
++            assert!(held.iter().all(|&b| b == 1));
++        }
++        assert!(Key::new(1, 0, MAX_RANGE + 1).is_none());
++        assert!(Key::new(1, 0, 0).is_none());
++    }
++}
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 0ef0caafc9ce89b2eefcee18c681478bdfd822d4..833d1e172859479cf6667989cc8c5c5025cf1ea5 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -755,6 +755,14 @@
+     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+ }
+ 
++/// A complete, native wave32 compute group on a 32-lane host. Only
++/// definitions proven converged by all_lane_blocks can use its full ballot.
++pub(super) fn single_wave32(native: &NativeProgram) -> bool {
++    !native.wave64 && host_max_wave() == 32
++        && matches!(native.io, StageIo::Cs(cs)
++            if cs.threads.iter().try_fold(1u32, |n, &x| n.checked_mul(x)) == Some(32))
++}
++
+ thread_local! {
+     /// See [`take_needs`].
+     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+@@ -1815,7 +1823,9 @@
+             exchange,
+             private_exchange_dwords: 0,
+             clane: None,
+-            every_lane: if FOLDED.get() { all_lane_blocks(x.st) } else { None },
++            every_lane: if FOLDED.get() || single_wave32(x.native) {
++                all_lane_blocks(x.st)
++            } else { None },
+             pair: None,
+             halves,
+             ticket,
+@@ -4074,7 +4084,7 @@
+         let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b))
+             || self.every_lane.as_ref().is_some_and(|all| made.is_none_or(|b| all.get(b).copied().unwrap_or(false)));
+         if !self.x.st.active.contains(&lo) && !whole {
+-            if self.exchange.is_some() && !self.local {
++            if self.exchange.is_some() && !self.local || single_wave32(self.x.native) {
+                 need(made.unwrap_or(0));
+             }
+             return Err(MASK_ELSEWHERE);
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index 6a98c10367a085592c02bac86d305cab71357fc5..8fc3b48a977e12cb49473b194e7897af9f5b5a7b 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -1225,7 +1225,8 @@
+     let original = match original {
+         Err(ShaderError::Unsupported { what, .. })
+             if native.stage == HwStage::Cs
+-                && what == lower::LANE_MASK
++                && (what == lower::LANE_MASK
++                    || (what == lower::MASK_ELSEWHERE && lower::single_wave32(native)))
+                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
+         {
+             let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), WidenMode::All, false);
