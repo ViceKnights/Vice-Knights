@@ -2,6 +2,12 @@
 
 # Vice Knights
 
+## 4.9.0.6 — Experimental launcher and streaming update
+
+[Source patch, build instructions and checksums](releases/R4.9.0.6/) · [Changelog](releases/R4.9.0.6/CHANGELOG.md)
+
+This update requires a matching R4.6 source tree. It checks the saved pipeline library before repeating launcher preload, adds an optional 4 GiB system RAM cache and supports five-scene launcher reels. One adaptive shadow compute shader now passes pipeline creation. The 195 geometry shaders and native 4K60 target remain open. No game files, executable or personal media are included.
+
 ## R4.6 — Native performance launcher
 
 [Source patch](releases/R4.6/Vice-Knights-R46.patch) · [Build instructions and test results](releases/R4.6/README.md) · [Example profile](releases/R4.6/ViceKnights.native4k.example) · [Changelog](releases/R4.6/CHANGELOG.md)
