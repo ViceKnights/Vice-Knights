@@ -1,0 +1,672 @@
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -1,4 +1,10 @@
+ # VIctory on NVIDIA
++
++## Vice Knights R4.9 streaming experiment
++
++Version 4.9.0.2 adds `VICTORY_DSTORAGE_IO=resident`. The first request fetches a compressed chunk of up to 1 MiB. Requests for the same open file, byte offset and length share that read. The Windows reader retains recently requested chunks in a 32 MiB cache, gives a recently hit chunk another turn before eviction, and makes room as demand moves through the archives. Each request still decodes into its own destination and signals through the original queue. Larger chunks and uncompressed inputs use the reference reader. The handles mode is the default.
++
++In the diagnostic Windows launcher, set `VICTORY_DSTORAGE_IO=ranges` for the archive reader or `VICTORY_DSTORAGE_IO=handles` for the reference path. The reader reuses compressed input from earlier successful reads on the same open archive. Each lookup requires the same offset and byte count. Uncompressed reads, chunks above 64 KiB and cache misses use the existing file reader. The cache retains up to 32 MiB of payload across open archives. The game’s decompression, destination writes and queue status handling still run for each request.
+ 
+ ## Vice Knights cinematic launcher R4.4
+ 
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,4 +1,14 @@
+ # Vice Knights release notes
++
++## 4.9.0.2 — Resident archive chunks
++
++- Added a bounded resident reader for compressed chunks through 1 MiB. Overlapping requests with identical ranges share a file read and keep their own output destinations and completion signals.
++- Added concurrent-load, eviction, failure-retry and queue-completion tests. Recent chunks can be served again until the working set moves on.
++
++## 4.9.0.1 · Local streaming experiment
++
++- Added an opt-in archive range cache to the DirectStorage request handler. It retains successfully read compressed input under a per-process 32 MiB payload limit.
++- Added queue completion, byte comparison, reopening identity and concurrent-reader lifetime checks. The local replay test accepts a list of archive paths and recorded offsets and sizes.
+ 
+ ## 4.4.0.1 · December 11, 2026
+ 
+diff --git a/apps/victory/cinema/brand.rc b/apps/victory/cinema/brand.rc
+--- a/apps/victory/cinema/brand.rc
++++ b/apps/victory/cinema/brand.rc
+@@ -1,7 +1,7 @@
+ 101 ICON "knight.ico"
+ 1 VERSIONINFO
+- FILEVERSION 4,8,0,1
+- PRODUCTVERSION 4,8,0,1
++ FILEVERSION 4,9,0,2
++ PRODUCTVERSION 4,9,0,2
+  FILEOS 0x40004L
+  FILETYPE 0x1L
+ BEGIN
+@@ -11,11 +11,11 @@
+   BEGIN
+    VALUE "CompanyName", "Vice Knights\0"
+    VALUE "FileDescription", "Vice Knights Performance Launcher\0"
+-   VALUE "FileVersion", "4.8.0.1\0"
++   VALUE "FileVersion", "4.9.0.2\0"
+    VALUE "InternalName", "ViceKnights\0"
+    VALUE "OriginalFilename", "ViceKnights.exe\0"
+    VALUE "ProductName", "Vice Knights\0"
+-   VALUE "ProductVersion", "4.8.0.1\0"
++   VALUE "ProductVersion", "4.9.0.2\0"
+    VALUE "Comments", "R4.3A renderer with native DLAA | GPL-3.0-or-later\0"
+   END
+  END
+diff --git a/apps/victory/cinema/player.cpp b/apps/victory/cinema/player.cpp
+--- a/apps/victory/cinema/player.cpp
++++ b/apps/victory/cinema/player.cpp
+@@ -245,7 +245,7 @@
+             text(valid?tags[i]:L"VICE KNIGHTS",42,517,500,14,cyan);
+             text(valid?titles[i]:L"Ready to play",40,540,600,37,white);
+             for(int k=0;k<3;k++)line(43+float(k)*43,606,78+float(k)*43,606,3,k==i?pink:white,k==i?1.f:.39f);
+-            text(L"R4.8   /   NATIVE DLAA",192,596,160,13,0xdbdae6);
++            text(L"R4.9   /   NATIVE DLAA",192,596,160,13,0xdbdae6);
+             selector(705,194,L"RESOLUTION    [R]",stage,hover==5);
+             selector(915,196,L"FRAME LIMIT    [F]",detail,hover==6);
+             MEMORYSTATUSEX mem{};
+diff --git a/crates/victory-hle/src/modules/dstorage.rs b/crates/victory-hle/src/modules/dstorage.rs
+--- a/crates/victory-hle/src/modules/dstorage.rs
++++ b/crates/victory-hle/src/modules/dstorage.rs
+@@ -433,6 +433,8 @@
+ }
+ 
+ mod native_dstorage;
++mod ranges;
++mod resident;
+ 
+ /// How files are read (`VICTORY_DSTORAGE_IO`).
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -448,6 +450,10 @@
+     Direct,
+     /// `windows`: experimental PC DirectStorage, with Win32 fallback.
+     Windows,
++    /// `ranges`: worker handles and a bounded cache of successfully read archive chunks.
++    Ranges,
++    /// Share exact in-flight reads and retain a bounded, recently used set of archive chunks.
++    Resident,
+ }
+ 
+ impl Io {
+@@ -460,6 +466,8 @@
+                 Ok("overlapped") => Io::Overlapped,
+                 Ok("direct") => Io::Direct,
+                 Ok("windows") => Io::Windows,
++                Ok("ranges") => Io::Ranges,
++                Ok("resident") => Io::Resident,
+                 _ => Io::DEFAULT,
+             };
+             tracing::info!(?io, "dstorage: how files are read (VICTORY_DSTORAGE_IO)");
+@@ -476,6 +484,8 @@
+     first: std::fs::File,
+     others: Box<[OnceLock<Option<std::fs::File>>]>,
+     io: Io,
++    // The first handle denies writing for its lifetime. A later open gets a fresh cache identity.
++    archive_open: Option<u64>,
+     native: OnceLock<Option<native_dstorage::NativeFile>>,
+ }
+ 
+@@ -485,14 +495,20 @@
+         let others = match io {
+             Io::One => 0,
+             Io::Overlapped => 1,
+-            Io::Handles | Io::Direct | Io::Windows => workers,
++            Io::Handles | Io::Direct | Io::Windows | Io::Ranges | Io::Resident => workers,
+         };
+-        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io, native: OnceLock::new() }
++        let archive_open = matches!(io, Io::Ranges | Io::Resident).then(ranges::new_open);
++        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io, archive_open, native: OnceLock::new() }
+     }
+ 
+     #[cfg(test)]
+     fn open_for_test(path: &str, io: Io) -> Files {
+-        Files::new(std::fs::File::open(path).unwrap(), io)
++        use std::os::windows::fs::OpenOptionsExt;
++        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
++        let mut open = std::fs::OpenOptions::new();
++        open.read(true);
++        if matches!(io, Io::Ranges | Io::Resident) { open.share_mode(FILE_SHARE_READ); }
++        Files::new(open.open(path).unwrap(), io)
+     }
+ 
+     /// Only Vec-owned host staging may be passed to the native bridge.
+@@ -581,7 +597,7 @@
+     fn read_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
+         let flags = match self.io {
+-            Io::One | Io::Handles | Io::Windows => 0,
++            Io::One | Io::Handles | Io::Windows | Io::Ranges | Io::Resident => 0,
+             Io::Overlapped => FILE_FLAG_OVERLAPPED,
+             Io::Direct => FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING,
+         };
+@@ -2532,14 +2548,39 @@
+ /// A compressed request's source: borrowed from memory, or read from the
+ /// file.
+ fn read_source(request: &Request) -> Result<Held, HRESULT> {
++    if request.source.is_null() {
++        return Err(E_INVALIDARG);
++    }
+     let size = request.source_size as usize;
+     if request.options & MEMORY_SOURCE != 0 {
+         // SAFETY: the title's source holds `size` bytes until completion.
+         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
+         return Ok(Held::Borrowed(bytes));
+     }
++    // SAFETY: execute has checked the source; a queued file request holds our file object live.
++    let file = unsafe { &*request.source.cast::<Instance<File>>() };
++    let files = &file.state.files;
++    if files.io == Io::Resident {
++        if let Some(key) = files.archive_open.and_then(|id| resident::Key::new(id, request.offset, size)) {
++            let (bytes, reused) = resident::cache().read(key, || {
++                let mut input = vec![0; size];
++                read_into_owned(request, &mut input)?;
++                Ok(input)
++            })?;
++            return Ok(Held::Resident(bytes, reused));
++        }
++    }
++    let key = if files.io == Io::Ranges {
++        files.archive_open.and_then(|id| ranges::Key::new(id, request.offset, size))
++    } else { None };
++    if let Some(bytes) = key.and_then(|k| ranges::cache().get(k)) {
++        return Ok(Held::Shared(bytes));
++    }
+     let mut bytes = Scratch::zeroed(size);
+     read_into_owned(request, &mut bytes.bytes)?;
++    if let Some(key) = key {
++        ranges::cache().insert(key, &bytes);
++    }
+     Ok(Held::Scratch(bytes))
+ }
+ 
+@@ -2547,6 +2588,8 @@
+ enum Held {
+     Borrowed(&'static [u8]),
+     Scratch(Scratch),
++    Shared(std::sync::Arc<[u8]>),
++    Resident(std::sync::Arc<Vec<u8>>, #[cfg_attr(not(test), allow(dead_code))] bool),
+ }
+ 
+ impl std::ops::Deref for Held {
+@@ -2555,6 +2598,8 @@
+         match self {
+             Held::Borrowed(bytes) => bytes,
+             Held::Scratch(bytes) => bytes,
++            Held::Shared(bytes) => bytes,
++            Held::Resident(bytes, _) => bytes,
+         }
+     }
+ }
+@@ -2986,6 +3031,8 @@
+ 
+ #[cfg(test)]
+ mod tests {
++    include!("dstorage/range_replay.rs");
++
+     use std::os::windows::ffi::OsStrExt;
+     use std::time::{Duration, Instant};
+ 
+diff --git a/crates/victory-hle/src/modules/dstorage/ranges.rs b/crates/victory-hle/src/modules/dstorage/ranges.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/victory-hle/src/modules/dstorage/ranges.rs
+@@ -0,0 +1,138 @@
++//! Recently read, complete compressed file ranges. The caller holds a read-only,
++//! write-denying archive handle. Each open has its own identity, even for the same path.
++use std::hash::{DefaultHasher, Hash, Hasher};
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::{Arc, Mutex, OnceLock};
++
++// Four-way sets grouped by payload size. A flood of 64 KiB reads cannot evict
++// the small chunks. Resident payload is bounded at 32 MiB for the whole process.
++const WAYS: usize = 4;
++const CLASSES: [(usize, usize); 4] = [(1024, 2048), (4096, 512), (16384, 128), (65536, 32)];
++const SET_COUNT: usize = 2048 + 512 + 128 + 32;
++
++#[derive(Clone, Copy, PartialEq, Eq, Hash)]
++pub(super) struct Key {
++    open: u64,
++    offset: u64,
++    size: usize,
++}
++
++pub(super) fn new_open() -> u64 {
++    static NEXT: AtomicU64 = AtomicU64::new(1);
++    NEXT.fetch_add(1, Relaxed)
++}
++
++impl Key {
++    pub(super) fn new(open: u64, offset: u64, size: usize) -> Option<Self> {
++        (size != 0 && size <= CLASSES[3].0).then_some(Self { open, offset, size })
++    }
++
++    fn set(self) -> usize {
++        let mut h = DefaultHasher::new();
++        self.hash(&mut h);
++        let hash = h.finish() as usize;
++        let mut start = 0;
++        for (size, count) in CLASSES {
++            if self.size <= size {
++                return start + (hash & (count - 1));
++            }
++            start += count;
++        }
++        unreachable!("oversized reads are not admitted")
++    }
++}
++
++struct Entry {
++    key: Key,
++    bytes: Arc<[u8]>,
++}
++
++pub(super) struct Cache {
++    // Each set is ordered from least to most recently used. No I/O or decoding under the lock.
++    sets: Box<[Mutex<Vec<Entry>>]>,
++    lookups: AtomicU64,
++    hits: AtomicU64,
++    bytes_saved: AtomicU64,
++}
++
++impl Cache {
++    fn new() -> Self {
++        Self {
++            sets: (0..SET_COUNT).map(|_| Mutex::new(Vec::new())).collect(),
++            lookups: AtomicU64::new(0),
++            hits: AtomicU64::new(0),
++            bytes_saved: AtomicU64::new(0),
++        }
++    }
++
++    pub(super) fn get(&self, key: Key) -> Option<Arc<[u8]>> {
++        let mut set = self.sets[key.set()].lock().unwrap_or_else(|e| e.into_inner());
++        let value = set.iter().position(|e| e.key == key).map(|index| {
++            let hit = set.remove(index);
++            let bytes = Arc::clone(&hit.bytes);
++            set.push(hit);
++            bytes
++        });
++        drop(set);
++        if value.is_some() {
++            self.hits.fetch_add(1, Relaxed);
++            self.bytes_saved.fetch_add(key.size as u64, Relaxed);
++        }
++        let lookups = self.lookups.fetch_add(1, Relaxed) + 1;
++        if lookups.is_multiple_of(2048) {
++            tracing::info!(lookups, hits = self.hits.load(Relaxed), bytes_saved = self.bytes_saved.load(Relaxed),
++                "dstorage: completed file ranges reused");
++        }
++        value
++    }
++
++    pub(super) fn insert(&self, key: Key, bytes: &[u8]) {
++        debug_assert_eq!(key.size, bytes.len());
++        let copy = Arc::from(bytes);
++        let mut set = self.sets[key.set()].lock().unwrap_or_else(|e| e.into_inner());
++        if set.iter().any(|e| e.key == key) {
++            return;  // A different worker finished the same range first.
++        }
++        if set.len() == WAYS {
++            set.remove(0);
++        }
++        set.push(Entry { key, bytes: copy });
++    }
++}
++
++pub(super) fn cache() -> &'static Cache {
++    static CACHE: OnceLock<Cache> = OnceLock::new();
++    CACHE.get_or_init(Cache::new)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn range_keys_distinguish_length_offset_and_each_open() {
++        let c = Cache::new();
++        let open = new_open();
++        let k = Key::new(open, 1024, 3).unwrap();
++        c.insert(k, b"abc");
++        assert_eq!(&*c.get(k).unwrap(), b"abc");
++        for other in [Key::new(open, 1025, 3), Key::new(open, 1024, 2), Key::new(new_open(), 1024, 3)] {
++            assert!(c.get(other.unwrap()).is_none());
++        }
++        assert!(Key::new(open, 0, 65537).is_none());
++        assert!(Key::new(open, 0, 0).is_none());
++        assert_eq!(CLASSES.iter().map(|(bytes, sets)| bytes * sets * WAYS).sum::<usize>(), 32 << 20);
++    }
++
++    #[test]
++    fn an_inflight_reader_keeps_its_bytes_when_a_set_evicts_them() {
++        let c = Cache::new();
++        let first = Key::new(new_open(), 0, 1).unwrap();
++        c.insert(first, b"a");
++        let reader = c.get(first).unwrap();
++        let collisions = (1..).map(|offset| Key { offset, ..first }).filter(|k| k.set() == first.set()).take(WAYS);
++        for k in collisions { c.insert(k, b"b"); }
++        assert!(c.get(first).is_none());
++        assert_eq!(&*reader, b"a");
++    }
++}
+diff --git a/crates/victory-hle/src/modules/dstorage/range_replay.rs b/crates/victory-hle/src/modules/dstorage/range_replay.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/victory-hle/src/modules/dstorage/range_replay.rs
+@@ -0,0 +1,106 @@
++// Included inside the DirectStorage tests to exercise the same factory, queue and file reader as gameplay.
++#[test]
++fn cached_archive_chunks_keep_their_bytes_and_ordered_status() {
++    check_cached_queue(Io::Ranges);
++}
++
++#[test]
++fn resident_archive_chunks_keep_their_bytes_and_ordered_status() {
++    check_cached_queue(Io::Resident);
++}
++
++fn check_cached_queue(mode: Io) {
++    let dir = tempfile::tempdir().unwrap();
++    let path = dir.path().join("cache-test.bin");
++    let plain = b"read the same chunk twice through the queue";
++    let packed = compress_zlib(plain);
++    std::fs::write(&path, &packed).unwrap();
++    let f = File {
++        files: Files::open_for_test(path.to_str().unwrap(), mode),
++        name: "cache-test.bin".into(),
++        path: Vec::new(),
++    };
++    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), f).cast();
++    let queue = new_queue(0);
++    let status = status_array(2);
++    let mut first = [0xcc; 64];
++    let mut again = [0xcc; 64];
++    let a = request(ZLIB, first.as_mut_ptr().cast(), first.len(), file, 0, packed.len());
++    let b = request(ZLIB, again.as_mut_ptr().cast(), again.len(), file, 0, packed.len());
++    enqueue(queue, &a);
++    enqueue_status(queue, status, 0);
++    void(queue, 0x30);
++    assert_eq!(wait(status, 0), S_OK);
++    assert_eq!(&first[..plain.len()], plain);
++    assert!(first[plain.len()..].iter().all(|&v| v == 0xcc));
++    assert!(matches!(read_source(&b), Ok(Held::Shared(_) | Held::Resident(_, true))));
++    enqueue(queue, &b);
++    enqueue_status(queue, status, 1);
++    void(queue, 0x30);
++    assert_eq!(wait(status, 1), S_OK);
++    assert_eq!(first, again);
++    // A different length must still attempt the real read and report EOF.
++    let invalid = request(ZLIB, again.as_mut_ptr().cast(), again.len(), file, 0, packed.len() + 1);
++    let bad = status_array(1);
++    enqueue(queue, &invalid);
++    enqueue_status(queue, bad, 0);
++    void(queue, 0x30);
++    assert_eq!(wait(bad, 0), END_OF_FILE);
++}
++
++#[test]
++#[ignore = "local capture replay; needs VICTORY_REPLAY_ARCHIVES, VICTORY_REPLAY_RANGES and VICTORY_REPLAY_GAME"]
++fn replay_captured_archive_reads() {
++    use std::io::BufRead;
++    use std::os::windows::fs::FileExt;
++
++    let game = std::fs::canonicalize(std::env::var_os("VICTORY_REPLAY_GAME").unwrap()).unwrap();
++    let list = std::fs::read_to_string(std::env::var_os("VICTORY_REPLAY_ARCHIVES").unwrap()).unwrap();
++    let mut files = Vec::new();
++    for line in list.lines() {
++        let path = game.join(line).canonicalize().unwrap();
++        assert!(path.starts_with(&game) && path.is_file());
++        let object = open(&path);
++        files.push((object, std::fs::File::open(path).unwrap()));
++    }
++    let rows = std::io::BufReader::new(std::fs::File::open(std::env::var_os("VICTORY_REPLAY_RANGES").unwrap()).unwrap())
++        .lines().map(|l| {
++            let line = l.unwrap();
++            let fields: Vec<u64> = line.split('\t').map(|s| s.parse().unwrap()).collect();
++            assert_eq!(fields.len(), 5);
++            (fields[0] as usize, fields[1], fields[2] as usize, fields[3], fields[4] as usize)
++        }).collect::<Vec<_>>();
++    let checking = std::env::var_os("VICTORY_REPLAY_COMPARE").is_some();
++    let mut expected = Vec::new();
++    let mut totals = [[0u64; 4]; 2];
++    let start = std::time::Instant::now();
++    for (index, &(id, offset, size, options, city)) in rows.iter().enumerate() {
++        let (object, reference) = &files[id];
++        let mut destination = 0u8; // read_source only needs the source fields.
++        let r = request(options, (&mut destination as *mut u8).cast(), size, *object, offset, size);
++        let bytes = if options & (ZLIB | BCPACK) != 0 {
++            read_source(&r).unwrap()
++        } else {
++            let mut raw = Scratch::zeroed(size);
++            read_into(&r, &mut raw.bytes).unwrap();
++            Held::Scratch(raw)
++        };
++        if checking {
++            expected.resize(size, 0);
++            let mut done = 0;
++            while done < size {
++                let count = reference.seek_read(&mut expected[done..], offset + done as u64).unwrap();
++                assert_ne!(count, 0, "reference ended at request {index}");
++                done += count;
++            }
++            assert!(*bytes == expected[..], "byte mismatch at request {index}");
++        }
++        let phase = &mut totals[city];
++        phase[0] += 1;
++        phase[1] += size as u64;
++        if matches!(bytes, Held::Shared(_) | Held::Resident(_, true)) { phase[2] += 1; phase[3] += size as u64; }
++        std::hint::black_box(&*bytes);
++    }
++    println!("ARCHIVE_REPLAY compare={checking} elapsed_ms={:.3} early={:?} city={:?}",
++        start.elapsed().as_secs_f64() * 1000.0, totals[0], totals[1]);
++}
+diff --git a/crates/victory-hle/src/modules/dstorage/resident.rs b/crates/victory-hle/src/modules/dstorage/resident.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/victory-hle/src/modules/dstorage/resident.rs
+@@ -0,0 +1,201 @@
++//! Compressed archive input shared across overlapping and recently completed reads.
++//! No archive I/O is performed while a shard lock is held.
++use std::collections::{HashMap, VecDeque};
++use std::hash::{DefaultHasher, Hash, Hasher};
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::{Arc, Mutex, OnceLock};
++
++const SHARDS: usize = 16;
++const SHARD_BYTES: usize = (32 << 20) / SHARDS;
++const MAX_ENTRIES: usize = 2048;
++const MAX_RANGE: usize = 1 << 20;
++
++#[derive(Clone, Copy, Eq, Hash, PartialEq)]
++pub(super) struct Key {
++    open: u64,
++    offset: u64,
++    size: usize,
++}
++
++impl Key {
++    pub(super) fn new(open: u64, offset: u64, size: usize) -> Option<Self> {
++        (size != 0 && size <= MAX_RANGE).then_some(Self { open, offset, size })
++    }
++
++    fn shard(self) -> usize {
++        let mut hash = DefaultHasher::new();
++        self.hash(&mut hash);
++        hash.finish() as usize % SHARDS
++    }
++}
++
++type Bytes = Arc<Vec<u8>>;
++type Outcome = Result<Bytes, i32>;
++type Pending = Arc<Mutex<Option<Outcome>>>;
++
++struct Entry {
++    bytes: Bytes,
++    used: bool,
++}
++
++#[derive(Default)]
++struct Shard {
++    ready: HashMap<Key, Entry>,
++    queue: VecDeque<Key>,
++    pending: HashMap<Key, Pending>,
++    bytes: usize,
++}
++
++impl Shard {
++    fn insert(&mut self, key: Key, bytes: Bytes) {
++        // A recently hit entry gets one more turn before retirement.
++        while self.bytes + key.size > SHARD_BYTES || self.ready.len() >= MAX_ENTRIES {
++            let oldest = self.queue.pop_front().expect("resident entry missing");
++            let age = self.ready.get_mut(&oldest).expect("resident key missing");
++            if std::mem::take(&mut age.used) {
++                self.queue.push_back(oldest);
++            } else {
++                self.ready.remove(&oldest);
++                self.bytes -= oldest.size;
++            }
++        }
++        self.bytes += key.size;
++        self.ready.insert(key, Entry { bytes, used: false });
++        self.queue.push_back(key);
++    }
++}
++
++#[derive(Default)]
++pub(super) struct Cache {
++    shards: [Mutex<Shard>; SHARDS],
++    requests: AtomicU64,
++    hits: AtomicU64,
++    joined: AtomicU64,
++    saved: AtomicU64,
++}
++
++impl Cache {
++    pub(super) fn read(&self, key: Key, load: impl FnOnce() -> Result<Vec<u8>, i32>) -> Result<(Bytes, bool), i32> {
++        let shard = &self.shards[key.shard()];
++        let pending = {
++            let mut state = shard.lock().unwrap_or_else(|e| e.into_inner());
++            if let Some(hit) = state.ready.get_mut(&key) {
++                hit.used = true;
++                let bytes = Arc::clone(&hit.bytes);
++                drop(state);
++                self.record(true, false, key.size);
++                return Ok((bytes, true));
++            }
++            Arc::clone(state.pending.entry(key).or_default())
++        };
++
++        // Only requests for these exact bytes can wait on this mutex. After an
++        // unsuccessful read, followers see its error and a later request can retry.
++        let mut slot = pending.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some(done) = slot.as_ref() {
++            let bytes = done.clone()?;
++            drop(slot);
++            self.record(true, true, key.size);
++            return Ok((bytes, true));
++        }
++        let result = load().map(Arc::new);
++        let mut state = shard.lock().unwrap_or_else(|e| e.into_inner());
++        state.pending.remove(&key);
++        if let Ok(bytes) = &result {
++            debug_assert_eq!(key.size, bytes.len());
++            state.insert(key, Arc::clone(bytes));
++        }
++        *slot = Some(result.clone());
++        drop(state);
++        drop(slot);
++        self.record(false, false, key.size);
++        result.map(|bytes| (bytes, false))
++    }
++
++    fn record(&self, hit: bool, joined: bool, size: usize) {
++        if hit {
++            self.hits.fetch_add(1, Relaxed);
++            self.saved.fetch_add(size as u64, Relaxed);
++            if joined { self.joined.fetch_add(1, Relaxed); }
++        }
++        let requests = self.requests.fetch_add(1, Relaxed) + 1;
++        if requests.is_multiple_of(2048) {
++            tracing::info!(requests, hits = self.hits.load(Relaxed), joined = self.joined.load(Relaxed),
++                           bytes_saved = self.saved.load(Relaxed), "dstorage: resident archive chunks");
++        }
++    }
++}
++
++pub(super) fn cache() -> &'static Cache {
++    static CACHE: OnceLock<Cache> = OnceLock::new();
++    CACHE.get_or_init(Cache::default)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::{Barrier, mpsc};
++    use std::time::Duration;
++
++    #[test]
++    fn concurrent_requests_share_one_file_read_and_can_retry_failure() {
++        let c = Cache::default();
++        let start = Barrier::new(6);
++        let loads = AtomicU64::new(0);
++        let k = Key::new(1, 37, 4).unwrap();
++        std::thread::scope(|scope| {
++            for _ in 0..6 {
++                scope.spawn(|| {
++                    start.wait();
++                    let (data, _) = c.read(k, || {
++                        loads.fetch_add(1, Relaxed);
++                        std::thread::sleep(Duration::from_millis(20));
++                        Ok(b"city".to_vec())
++                    }).unwrap();
++                    assert_eq!(data.as_slice(), b"city");
++                });
++            }
++        });
++        assert_eq!(loads.load(Relaxed), 1);
++        assert_eq!(c.hits.load(Relaxed), 5);
++        let other = Key::new(2, 37, 4).unwrap();
++        assert_eq!(c.read(other, || Err(-7)).unwrap_err(), -7);
++        assert_eq!(c.read(other, || Ok(b"road".to_vec())).unwrap().0.as_slice(), b"road");
++    }
++
++    #[test]
++    fn another_chunk_in_the_same_shard_can_complete_while_one_is_reading() {
++        let c = Cache::default();
++        let a = Key::new(1, 0, 1).unwrap();
++        let b = (1..).map(|offset| Key {offset, ..a}).find(|v| v.shard() == a.shard()).unwrap();
++        let (started, wait) = mpsc::channel();
++        let (finish, until) = mpsc::channel();
++        std::thread::scope(|scope| {
++            scope.spawn(|| {
++                c.read(a, move || {
++                    started.send(()).unwrap();
++                    until.recv_timeout(Duration::from_secs(5)).unwrap();
++                    Ok(vec![1])
++                }).unwrap();
++            });
++            wait.recv_timeout(Duration::from_secs(5)).unwrap();
++            assert_eq!(c.read(b, || Ok(vec![2])).unwrap().0.as_slice(), &[2]);
++            finish.send(()).unwrap();
++        });
++    }
++
++    #[test]
++    fn evicted_chunks_can_be_reloaded_without_invalidating_a_worker() {
++        let c = Cache::default();
++        let a = Key::new(5, 0, MAX_RANGE).unwrap();
++        let held = c.read(a, || Ok(vec![1; MAX_RANGE])).unwrap().0;
++        let same = (1..).map(|offset| Key { offset, ..a }).filter(|v| v.shard() == a.shard());
++        for k in same.take(SHARD_BYTES / MAX_RANGE) {
++            c.read(k, || Ok(vec![2; MAX_RANGE])).unwrap();
++        }
++        assert!(!c.read(a, || Ok(vec![3; MAX_RANGE])).unwrap().1);
++        assert!(held.iter().all(|&b| b == 1));
++        assert!(Key::new(1, 0, MAX_RANGE + 1).is_none());
++        assert!(Key::new(1, 0, 0).is_none());
++    }
++}
