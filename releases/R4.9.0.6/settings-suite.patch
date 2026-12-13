@@ -1,0 +1,739 @@
+Vice Knights | Settings suite and NVIDIA mode validation
+Incremental patch for the matching pre-settings Vodka trial source (4.9.0.6 lineage).
+Apply from the source root with git apply --check then git apply.
+Build with cargo build --locked --profile diag --features vk-launcher,diagnostics -p victory --bin ViceKnights
+Local launcher tests 105 passed. Cache checks passed. Gameplay and 4K60 unverified.
+Base file SHA256 (LF normalized)
+bb1ace3595ba5d197498908c3091f8d613a19faea74d9cae1a31d4479218f05b crates/victory-gpu/src/host/menu.rs
+1566b7fa499767515d0e516d75fa31da3c53e521c2fa137192ee33d8ce596604 apps/victory/cinema/player.cpp
+465da50d4242c61e431ff2260b0a5fbdabdc3432298dc62e53eacff46b5e637d apps/victory/src/vk_launcher.rs
+54f98172153c2b184b2c17cd6675c9a8e7d7f43d3fa9808048b86b7751480ca6 apps/victory/src/play.rs
+de20fabf1edd0566aa0e6be30d441b13191f41ba69825e2b44186835e6b25639 apps/victory/src/main.rs
+--- a/apps/victory/src/main.rs
++++ b/apps/victory/src/main.rs
+@@ -678,7 +678,13 @@
+             run::run(&ready.exe, Unimplemented::Trap, false, true, console)
+         });
+         #[cfg(all(windows, feature = "vk-launcher"))]
+-        if let Err(e) = &done { vk_launcher::error(&format!("{e:#}")); }
++        if let Err(e) = &done {
++            let message = format!("{e:#}");
++            if let Some(dir) = std::env::var_os("VK_EVIDENCE_DIR") {
++                let _ = std::fs::write(std::path::PathBuf::from(dir).join("launch-error.txt"), &message);
++            }
++            vk_launcher::error(&message);
++        }
+         #[cfg(not(all(windows, feature = "vk-launcher")))]
+         if let Err(e) = &done
+             && bare
+--- a/apps/victory/src/play.rs
++++ b/apps/victory/src/play.rs
+@@ -504,6 +504,19 @@
+         .collect()
+ }
+ 
++// Output dimensions do not determine whether the player selected DLAA or upscaling.
++fn validate_image_mode(planned: &BTreeMap<String, String>, actual: &BTreeMap<String, String>) -> anyhow::Result<()> {
++    if planned.contains_key("VICTORY_DLSS") {
++        let mode = planned.get("VICTORY_DLSS_MODE").context("Missing NVIDIA image mode")?;
++        anyhow::ensure!(
++            actual.get("VICTORY_DLSS").is_some_and(|v| v == "1")
++                && actual.get("VICTORY_DLSS_MODE") == Some(mode),
++            "Could not activate NVIDIA mode {mode}. Check the local Streamline files and profile overrides."
++        );
++    }
++    Ok(())
++}
++
+ /// The settings of a start and whether it is the Series S profile: the
+ /// options, what the menu saved over them (`menu`), `--set` over both.
+ /// `streamline`: the folder with NVIDIA's files, if there is one.
+@@ -1354,12 +1367,8 @@
+         // Isolate the driver-specific native pipeline library from the original launcher.
+         s.insert("VICTORY_CACHE_DIR".into(), here.join("cache").to_string_lossy().into_owned());
+     }
+-    if menu_file == program.with_extension("native4k") &&
+-        (s.contains_key("VICTORY_NATIVE_4K_DLAA") || s.contains_key("VICTORY_NATIVE_1440P")) {
+-        anyhow::ensure!(
+-            s.contains_key("VICTORY_DLSS") && s.get("VICTORY_DLSS_MODE").is_some_and(|v| v == "dlaa"),
+-            "Native DLAA needs the local NVIDIA Streamline files. Check the NVIDIA SDK folder."
+-        );
++    if menu_file == program.with_extension("native4k") {
++        validate_image_mode(&planned, &s)?;
+     }
+     let no_dlss_note = s.remove(NO_DLSS_NOTE).unwrap_or_default();
+     // Mouse and keyboard (F1, MOUSE AND KEYBOARD; ItsMK1/VIctory-MnK-patches, GPL-3.0): the
+@@ -1906,11 +1915,36 @@
+ 
+     #[test]
+     #[cfg(feature = "vk-launcher")]
++    fn image_mode_is_independent_of_output_and_framegen() {
++        for four_k in [false, true] {
++            for (q, mode) in ["dlaa", "quality", "balanced", "performance"].into_iter().enumerate() {
++                for fg in [0, 1] {
++                    let mut menu = Vec::new();
++                    crate::vk_launcher::NativeProfile { four_k, fps: 60, extra: [q, fg, 3, 0, 0] }.apply(&mut menu);
++                    let planned = settings(&options(), &menu, Some(Path::new("."))).0;
++                    let mut actual = settings(&options(), &menu, Some(Path::new("sdk"))).0;
++                    assert_eq!(actual["VICTORY_DLSS_MODE"], mode);
++                    assert_eq!(actual.contains_key("VICTORY_NATIVE_1440P"), !four_k);
++                    validate_image_mode(&planned, &actual).unwrap();
++                    actual.insert("VICTORY_DLSS_MODE".into(), "wrong".into());
++                    assert!(validate_image_mode(&planned, &actual).is_err());
++                    assert!(validate_image_mode(&planned, &settings(&options(), &menu, None).0).is_err());
++                }
++            }
++        }
++        let off = settings(&options(), &parse_menu("VICTORY_MENU_RES=1440
++VICTORY_MENU_DLSS=off
++"), None).0;
++        validate_image_mode(&off, &off).unwrap();
++    }
++
++    #[test]
++    #[cfg(feature = "vk-launcher")]
+     fn native_launcher_resolves_all_six_paced_modes_and_clears_old_overrides() {
+         for four_k in [false, true] {
+             for (fps, interval) in [(60,"16667"),(90,"11111"),(120,"8333")] {
+                 let mut menu = parse_menu("VICTORY_MENU_FRAMEGEN=3\nVICTORY_MENU_CONSOLE=series-s\nVICTORY_MENU_DLSS=balanced\nVICTORY_FRAME_INTERVAL_US=50000\nVICTORY_FRAMEGEN=1\nVICTORY_NATIVE_4K_DLAA=1\nVICTORY_RENDER_1080P=1\n");
+-                crate::vk_launcher::NativeProfile { four_k, fps }.apply(&mut menu);
++                crate::vk_launcher::NativeProfile { four_k, fps, extra:[0,0,2,0,0] }.apply(&mut menu);
+                 let (s, small) = settings(&options(), &menu, Some(Path::new("sdk")));
+                 assert!(!small && !s.contains_key("VICTORY_FRAMEGEN") && !s.contains_key("VICTORY_RENDER_1080P"));
+                 assert_eq!(s["VICTORY_FRAME_INTERVAL_US"],interval);
+--- a/apps/victory/src/vk_launcher.rs
++++ b/apps/victory/src/vk_launcher.rs
+@@ -18,15 +18,18 @@
+ const MINIMIZE: i32 = 4;
+ const RESOLUTION: i32 = 5;
+ const LIMIT: i32 = 6;
++const QUALITY:[&str;4]=["dlaa","quality","balanced","performance"];
++const CACHE:[&str;4]=["32","128","2048","4096"];
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(crate) struct NativeProfile {
+     pub(crate) four_k: bool,
+     pub(crate) fps: u32,
++    pub(crate) extra:[usize;5],
+ }
+ impl NativeProfile {
+     fn initial() -> Self {
+-        Self { four_k: false, fps: 60 }
++        Self { four_k: false, fps: 60, extra:[0,0,2,0,0] }
+     }
+     fn from_package(exe: &std::path::Path) -> Self {
+         let settings = std::fs::read_to_string(exe.with_extension("native4k")).unwrap_or_default();
+@@ -34,7 +37,15 @@
+             .filter_map(|line| line.split_once('='))
+             .find(|(key, _)| key.trim() == "VICTORY_MENU_RES")
+             .map(|(_, value)| value.trim());
+-        Self { four_k: resolution == Some("4k"), ..Self::initial() }
++        let get=|k:&str| settings.trim_start_matches('\u{feff}').lines().rev().filter_map(|l|l.split_once('=')).find(|(key,_)|key.trim()==k).map(|(_,v)|v.trim()).unwrap_or("");
++        Self { four_k: resolution==Some("4k"), fps:match get("VICTORY_MENU_FPS"){"90"=>90,"120"=>120,"30"=>30,"1000"=>1000,_=>60},
++            extra:[QUALITY.iter().position(|s|*s==get("VICTORY_MENU_DLSS")).unwrap_or(0),
++                   usize::from(get("VICTORY_MENU_FRAMEGEN")=="2"),
++                   CACHE.iter().position(|s|*s==get("VICTORY_DSTORAGE_RESIDENT_MIB")).unwrap_or(2),
++                   usize::from(get("VICTORY_FPS_LINE")=="1"),
++                   usize::from(get("VICTORY_MENU_CONSOLE")=="series-s" || resolution==Some("1080to1440"))
++                   | (usize::from(matches!(get("VICTORY_MENU_DLSS"),"off"|"ultraperformance"))<<1)
++                   | (usize::from(!matches!(get("VICTORY_MENU_FRAMEGEN"),""|"0"|"2") || !matches!(get("VICTORY_MENU_FG_TYPE"),""|"dlss"))<<2)] }
+     }
+     fn benchmark(value: &str) -> Option<Self> {
+         let (resolution, cap) = value.split_once('@')?;
+@@ -49,10 +60,14 @@
+             "120" => 120,
+             _ => return None,
+         };
+-        Some(Self { four_k, fps })
++        Some(Self { four_k, fps, extra:[0,0,2,0,0] })
+     }
+     fn cycle(&mut self, control: i32) {
+         match control {
++            RESOLUTION if self.extra[4]&1!=0 => {self.extra[4]&=!1;self.four_k=false;},
++            7 if self.extra[4]&2!=0 => {self.extra[4]&=!2;self.extra[0]=0;},
++            8 if self.extra[4]&4!=0 => {self.extra[4]&=!4;self.extra[1]=0;},
++            7..=10 => {let i=(control-7) as usize; self.extra[i]=(self.extra[i]+1)%[4,2,4,2][i];},
+             RESOLUTION => self.four_k = !self.four_k,
+             LIMIT => self.fps = match self.fps { 60 => 90, 90 => 120, _ => 60 },
+             _ => {}
+@@ -64,20 +79,30 @@
+             ("VICTORY_MENU_RES", if self.four_k { "4k" } else { "1440" }),
+             ("VICTORY_MENU_FPS", fps.as_str()),
+             ("VICTORY_MENU_CONSOLE", "series-x"),
+-            ("VICTORY_MENU_DLSS", "dlaa"),
++            ("VICTORY_MENU_DLSS", QUALITY[self.extra[0]]),
++            ("VICTORY_DSTORAGE_IO","resident"),
++            ("VICTORY_DSTORAGE_RESIDENT_MIB", CACHE[self.extra[2]]),
++            ("VICTORY_FPS_LINE",["0","1"][self.extra[3]]),
+             ("VICTORY_MENU_FG_TYPE", "dlss"),
+-            ("VICTORY_MENU_FRAMEGEN", "0"),
++            ("VICTORY_MENU_FRAMEGEN", ["0","2"][self.extra[1]]),
+             ("VICTORY_MFG_UNLOCKER", ""),
+             ("VICTORY_FORCE_MFG_RTX40", "0"),
+             ("VICTORY_STREAMLINE_PRESENT", "1"),
+             ("VICTORY_FRAME_INTERVAL_DRAWS", "500"),
+         ];
+-        menu.retain(|(k, _)| !fields.iter().any(|(key, _)| *key == k)
++        // Keep the richer in-game choices until that quick selector is changed.
++        let advanced=|k:&str| match k {
++            "VICTORY_MENU_CONSOLE"|"VICTORY_MENU_RES"=>self.extra[4]&1!=0,
++            "VICTORY_MENU_DLSS"=>self.extra[4]&2!=0,
++            "VICTORY_MENU_FRAMEGEN"|"VICTORY_MENU_FG_TYPE"=>self.extra[4]&4!=0,
++            _=>false,
++        };
++        menu.retain(|(k, _)| advanced(k) || !fields.iter().any(|(key, _)| *key == k)
+             && !matches!(k.as_str(), "VICTORY_NATIVE_4K_DLAA" | "VICTORY_NATIVE_1440P" |
+                 "VICTORY_FRAME_INTERVAL_US" | "VICTORY_FRAME_INTERVAL_MS" | "VICTORY_FRAMEGEN" |
+                 "VICTORY_FRAMEGEN_X" | "VICTORY_FSR_FRAMEGEN" | "VICTORY_RENDER_1080P" |
+                 "VICTORY_PC_FSR" | "VICTORY_DLSS_MODE" | "VICTORY_DLSS"));
+-        menu.extend(fields.map(|(k,v)| (k.to_owned(), v.to_owned())));
++        menu.extend(fields.into_iter().filter(|(k,_)|!advanced(k)).map(|(k,v)| (k.to_owned(), v.to_owned())));
+     }
+ }
+ thread_local! {
+@@ -223,9 +248,12 @@
+         } else {
+             format!("{}   /   {} UNTRANSLATED", p.stage, p.unsupported)
+         };
++        // In menu mode the progress counters carry the two selector rows.
++        let [q,g,c,h,custom]=self.profile.extra;
++        let (a,b)=if self.mode==0 {((q+4*g+8*custom) as i64,(c+4*h) as i64)} else {(a,b)};
+         let (stage, detail) = if self.mode == 0 {
+-            (if self.profile.four_k { "3840 × 2160" } else { "2560 × 1440" }.to_string(),
+-             format!("{} FPS", self.profile.fps))
++            (if custom&1!=0 {"In-game preset"} else if self.profile.four_k { "3840 × 2160" } else { "2560 × 1440" }.to_string(),
++             if self.profile.fps==1000 {"Uncapped".into()} else {format!("{} FPS", self.profile.fps)})
+         } else { (stage, p.message) };
+         // SAFETY: the player and both UTF-16 buffers live for the entire synchronous call.
+         self.failed = unsafe {
+@@ -247,6 +275,10 @@
+     match (x, y) {
+         (1094..=1137, 20..=69) => CLOSE,
+         (1050..=1093, 20..=69) => MINIMIZE,
++        (705..=899, 363..=416) if mode == 0 => 7,
++        (915..=1111, 363..=416) if mode == 0 => 8,
++        (705..=899, 426..=479) if mode == 0 => 9,
++        (915..=1111, 426..=479) if mode == 0 => 10,
+         (705..=899, 489..=542) if mode == 0 => RESOLUTION,
+         (915..=1111, 489..=542) if mode == 0 => LIMIT,
+         (915..=1111, 552..=606) if mode == 0 => PLAY,
+@@ -323,6 +355,10 @@
+             }
+             WM_KEYDOWN => match wp {
+                 27 => CLOSE,
++                81 if mode==0 => 7,
++                71 if mode==0 => 8,
++                67 if mode==0 => 9,
++                72 if mode==0 => 10,
+                 82 if mode == 0 => RESOLUTION,
+                 70 if mode == 0 => LIMIT,
+                 9 => {
+@@ -331,7 +367,7 @@
+                             s.focus = if mode == 0 {
+                                 match s.focus {
+                                     PLAY => PRELOAD,
+-                                    PRELOAD => RESOLUTION,
++                                    PRELOAD => 7, 7=>8, 8=>9, 9=>10, 10=>RESOLUTION,
+                                     RESOLUTION => LIMIT,
+                                     LIMIT => CLOSE,
+                                     _ => PLAY,
+@@ -364,12 +400,12 @@
+             }
+             _ => return DefWindowProcW(hwnd, msg, wp, lp),
+         };
+-        if matches!(action, RESOLUTION | LIMIT) && mode == 0 {
++        if matches!(action, RESOLUTION | LIMIT | 7..=10) && mode == 0 {
+             VIEW.with(|v| {
+                 if let Some(s) = v.borrow_mut().as_mut() {
+                     s.benchmark = false;
+                     s.profile.cycle(action);
+-                    s.focus = if msg == WM_KEYDOWN && matches!(wp, 82 | 70) { PLAY } else { action };
++                    s.focus = if msg == WM_KEYDOWN && matches!(wp, 82 | 70 | 81 | 71 | 67 | 72) { PLAY } else { action };
+                 }
+             });
+         } else if action == MINIMIZE {
+@@ -693,7 +729,7 @@
+         assert_eq!(NativeProfile::from_package(&exe), NativeProfile::initial());
+         std::fs::write(&profile, "\u{feff}VICTORY_MENU_RES = 4k\r\n").unwrap();
+         let chosen = NativeProfile::from_package(&exe);
+-        assert_eq!(chosen, NativeProfile { four_k: true, fps: 60 });
++        assert_eq!(chosen, NativeProfile { four_k: true, fps: 60, extra:[0,0,2,0,0] });
+         let mut menu = Vec::new();
+         chosen.apply(&mut menu);
+         assert!(menu.contains(&("VICTORY_MENU_RES".to_owned(), "4k".to_owned())));
+@@ -710,8 +746,38 @@
+         for res in ["1440", "4k"] {
+             for fps in [60, 90, 120] {
+                 assert_eq!(NativeProfile::benchmark(&format!("{res}@{fps}")),
+-                    Some(NativeProfile { four_k: res == "4k", fps }));
+-            }
++                    Some(NativeProfile { four_k: res == "4k", fps, extra:[0,0,2,0,0] }));
++            }
++        }
++    }
++    #[test]
++    fn advanced_presets_survive_quick_launch() {
++        let dir=tempfile::tempdir().unwrap();
++        let exe=dir.path().join("ViceKnights.exe");
++        let settings="VICTORY_MENU_CONSOLE=series-s\nVICTORY_MENU_DLSS=off\nVICTORY_MENU_FRAMEGEN=3\nVICTORY_MENU_FG_TYPE=fsr\nVICTORY_MENU_FPS=30";
++        std::fs::write(exe.with_extension("native4k"),settings).unwrap();
++        let mut p=NativeProfile::from_package(&exe);
++        let saved:Vec<_>=settings.lines().map(|l|l.split_once('=').unwrap()).map(|(k,v)|(k.to_owned(),v.to_owned())).collect();
++        let mut menu=saved.clone();
++        p.apply(&mut menu);
++        assert!(saved.iter().all(|item|menu.contains(item)));
++        for id in [RESOLUTION,7,8] {p.cycle(id);}
++        p.apply(&mut menu);
++        assert_eq!(p.extra[4],0);
++        assert!(menu.contains(&("VICTORY_MENU_DLSS".into(),"dlaa".into())));
++    }
++    #[test]
++    fn extra_menu_options() {
++        let mut p=NativeProfile::initial();
++        for (x,y,id) in [(800,380,7),(960,380,8),(800,440,9),(960,440,10)] {
++            assert_eq!(hit(x,y,0),id);
++            assert_eq!(hit(x,y,1),0);
++            p.cycle(id);
++        }
++        let mut menu=vec![];
++        p.apply(&mut menu);
++        for (k,v) in [("VICTORY_MENU_DLSS","quality"),("VICTORY_MENU_FRAMEGEN","2"),("VICTORY_DSTORAGE_RESIDENT_MIB","4096"),("VICTORY_FPS_LINE","1")] {
++            assert!(menu.contains(&(k.to_owned(),v.to_owned())));
+         }
+     }
+     #[test]
+--- a/apps/victory/cinema/player.cpp
++++ b/apps/victory/cinema/player.cpp
+@@ -240,17 +240,17 @@
+     void line(float x,float y,float x2,float y2,float stroke,unsigned color,float a=1){
+         ink->SetColor(ColorF(color,a));dc->DrawLine(Point2F(x,y),Point2F(x2,y2),ink.Get(),stroke);
+     }
+-    void selector(float x,float w,const wchar_t* label,const wchar_t* value,bool hover){
+-        auto box=RoundedRect(RectF(x,489,x+w,542),9,9);
++    void selector(float x,float w,const wchar_t* label,const wchar_t* value,bool hover,float y=489){
++        auto box=RoundedRect(RectF(x,y+0,x+w,y+53),9,9);
+         ink->SetColor(ColorF(hover?0x30213f:0x120f21,.94f));
+         dc->FillRoundedRectangle(box,ink.Get());
+         ink->SetColor(ColorF(hover?0x81f7f2:0xffffff,hover?.94f:.27f));
+         dc->DrawRoundedRectangle(box,ink.Get(),1);
+-        text(label,x+15,493,w-30,10,0x81f7f2);
+-        text(value,x+15,507,w-38,17,0xffffff);
++        text(label,x+15,y+4,w-30,10,0x81f7f2);
++        text(value,x+15,y+18,w-38,17,0xffffff);
+         float r=x+w-22;
+-        line(r-4,510,r+2,516,2,0xff65a8);
+-        line(r+2,516,r-4,522,2,0xff65a8);
++        line(r-4,y+21,r+2,y+27,2,0xff65a8);
++        line(r+2,y+27,r-4,y+33,2,0xff65a8);
+     }
+     void button(float x,float w,const wchar_t* s,bool hover,bool primary){
+         auto rect=RoundedRect(RectF(x,552,x+w,606),9,9);
+@@ -343,7 +343,13 @@
+             text(valid?titles[i]:L"Ready to play",40,540,600,37,white);
+             const float pitch=129.f/scenes;
+             for(int k=0;k<scenes;k++)line(43+k*pitch,606,43+(k+1)*pitch-7,606,3,k==i?pink:white,k==i?1.f:.39f);
+-            text(L"R4.9   /   NATIVE DLAA",192,596,160,13,0xdbdae6);
++            text(L"R4.9   /   GRAPHICS",192,596,160,13,0xdbdae6);
++            const wchar_t* quality[]={L"Native DLAA",L"DLSS Quality",L"DLSS Balanced",L"DLSS Perf."};
++            const wchar_t* sizes[]={L"32 MiB",L"128 MiB",L"2 GiB",L"4 GiB"};
++            selector(705,194,L"IMAGE QUALITY    [Q]",(n&16)?L"In-game preset":quality[n&3],hover==7,363);
++            selector(915,196,L"FRAME GEN    [G]",(n&32)?L"In-game preset":(n&4)?L"DLSS 2x":L"Off",hover==8,363);
++            selector(705,194,L"RAM CACHE    [C]",sizes[total&3],hover==9,426);
++            selector(915,196,L"FPS DISPLAY    [H]",(total&4)?L"On":L"Off",hover==10,426);
+             selector(705,194,L"RESOLUTION    [R]",stage,hover==5);
+             selector(915,196,L"FRAME LIMIT    [F]",detail,hover==6);
+             MEMORYSTATUSEX mem{};
+--- a/crates/victory-gpu/src/host/menu.rs
++++ b/crates/victory-gpu/src/host/menu.rs
+@@ -307,10 +307,18 @@
+     Item { var: "VICTORY_POOL_SMALL", label: "TIGHT TEXTURE PACKING", values: &[("1", "ON"), ("0", "OFF")], live: false },
+     // Idle textures kept at their small levels when the card is full (VICTORY_SLOT_DEMOTE).
+     Item { var: "VICTORY_SAMPLED_EVICT", label: "SHRINK IDLE TEXTURES", values: &[("1", "ON"), ("0", "OFF")], live: false },
++    Item { var: "VICTORY_DSTORAGE_RESIDENT_MIB", label: "ARCHIVE CACHE", values: &[("32","32 MIB"),("128","128 MIB"),("2048","2 GIB"),("4096","4 GIB")], live: false },
++    Item { var: "VICTORY_RESIDENT_LATER", label: "ASYNC RESIDENCY", values: &[("0","OFF"),("1","ON")], live: false },
++    Item { var: "VICTORY_GPU_DETILE", label: "GPU TEXTURE CONVERSION", values: &[("0","OFF"),("1","ON")], live: false },
++    Item { var: "VICTORY_ROOT_DELTA", label: "REUSE CONSTANTS", values: &[("0","OFF"),("1","ON")], live: false },
++    Item { var: "VICTORY_COMING_AT_SUBMIT", label: "DESCRIPTOR WAIT", values: &[("0","AT CLOSE"),("1","AT SUBMIT")], live: false },
++    Item { var: "VICTORY_MENU_PAD", label: "CONTROLLER MENU", values: &[("0","OFF"),("1","BOTH STICKS")], live: false },
+ ];
+ 
+ /// The menu's pages, as a game's settings have them; PAGE UP/DOWN or LB/RB go between them.
+-const TABS: [&str; 5] = ["DISPLAY", "GRAPHICS", "FRAME RATE", "CONTROLS", "ADVANCED"];
++const HOME:usize=7;
++const SECTIONS:[&str;8]=["BACK TO GAME","DISPLAY         /   SCREEN AND MONITOR","GRAPHICS        /   LIGHTING AND TEXTURES","FRAME RATE      /   LIMIT AND GENERATION","CONTROLS        /   INPUT AND BINDINGS","GPU             /   RENDERING OPTIONS","STREAMING       /   CACHE AND TEXTURE MEMORY","SYSTEM          /   CPU AND GPU SCHEDULING"];
++const TABS: [&str; 7] = ["DISPLAY", "IMAGE", "FPS", "INPUT", "GPU", "STREAM", "SYSTEM"];
+ 
+ /// A page that holds every setting (the tests' view of the list).
+ #[cfg(test)]
+@@ -325,6 +333,10 @@
+         | "VICTORY_WATER_LIGHT" | "VICTORY_LEAVE_OUT" => 1,
+         FRAMEGEN | "VICTORY_MENU_FG_TYPE" | "VICTORY_MOVIE_GATE" | MFG | FORCE_MFG | "VICTORY_MENU_FPS" => 2,
+         "VICTORY_CONTROLS" | "VICTORY_MOUSE_CAPTURE" | "VICTORY_MNK" | BINDS | "VICTORY_VEHICLE_AUTO_CENTER" | "VICTORY_IME_ENGLISH" => 3,
++        "VICTORY_MENU_PAD" => 3,
++        "VICTORY_DSTORAGE_RESIDENT_MIB" | "VICTORY_RESIDENT_LATER" | "VICTORY_GPU_DETILE"
++        | "VICTORY_SAMPLED_EVICT" | "VICTORY_POOL_SMALL" | "VICTORY_TEXTURE_NO_WAIT" | "VICTORY_PAINTED_EVERY" => 5,
++        "VICTORY_ROOT_DELTA" | "VICTORY_COMING_AT_SUBMIT" | "VICTORY_THIN" | "VICTORY_ASYNC_SUBMIT" | "VICTORY_JOIN_PARTS" => 6,
+         _ => 4,
+     }
+ }
+@@ -338,6 +350,13 @@
+ /// (`every_line_says_what_it_does`).
+ fn about_item(var: &str) -> [&'static str; 3] {
+     match var {
++        "VICTORY_DSTORAGE_RESIDENT_MIB" => ["LIMITS THE FILE DATA KEPT IN SYSTEM RAM.", "USE A SMALLER CACHE IF WINDOWS IS LOW ON MEMORY.", "TAKES EFFECT AFTER RESTART."],
++        "VICTORY_RESIDENT_LATER" => ["ASK WINDOWS TO PAGE IN NEW GPU RESOURCES EARLY.", "THE RENDERER STILL WAITS BEFORE THEY ARE USED.", "TAKES EFFECT AFTER RESTART."],
++        "VICTORY_GPU_DETILE" => ["LET THE GPU REARRANGE SUPPORTED TEXTURES.", "COMPARE FRAME TIMES ON THE SAME ROUTE.", "TAKES EFFECT AFTER RESTART."],
++        "VICTORY_ROOT_DELTA" => ["SEND ONLY THE CHANGED RANGE OF DRAW CONSTANTS.", "TURN OFF TO COMPARE WITH FULL UPDATES.", "TAKES EFFECT AFTER RESTART."],
++        "VICTORY_COMING_AT_SUBMIT" => ["CHOOSE WHEN TO WAIT FOR RESOURCE CHECKS.", "AT SUBMIT CAN OVERLAP MORE WORK WITH RECORDING.", "TAKES EFFECT AFTER RESTART."],
++        "VICTORY_MENU_PAD" => ["PRESS BOTH STICKS TO OPEN OR CLOSE THE MENU.", "USE THE D-PAD AND BUMPERS TO NAVIGATE.", "TAKES EFFECT AFTER RESTART."],
++
+         "VICTORY_ADVISOR" => [
+             "A LINE AT THE TOP SAYS WHAT HOLDS THE FRAME RATE BACK",
+             "(THE CARD, THE CPU, PENDING PIPELINES) AND WHAT",
+@@ -971,14 +990,163 @@
+     (bitmap[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
+ }
+ 
+-fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
++// Encode the menu palette once per repaint. Preserve the one-line FPS strip.
++fn ink(format: DXGI_FORMAT, rgb:[u8;3]) -> [u8;8] {
++    let [r,g,b]=rgb;
++    let mut out=[0;8];
++    match format {
++        DXGI_FORMAT_R16G16B16A16_FLOAT => {
++            for (i,c) in [r,g,b,255].into_iter().enumerate() {
++                let v=(f32::from(c)/255.).powf(2.2);
++                let bits=v.to_bits();
++                let half=if v<0.00006103515625 { (v*16777216.) as u16 } else { ((bits-0x38000000)>>13) as u16 };
++                out[i*2..i*2+2].copy_from_slice(&half.to_le_bytes());
++            }
++        }
++        DXGI_FORMAT_R10G10B10A2_UNORM => {
++            let ten=|v:u8|u32::from(v)*1023/255;
++            out[..4].copy_from_slice(&(0xc0000000 | ten(r) | ten(g)<<10 | ten(b)<<20).to_le_bytes());
++        }
++        DXGI_FORMAT_B8G8R8A8_UNORM => out[..4].copy_from_slice(&[b,g,r,255]),
++        _ => out[..4].copy_from_slice(&[r,g,b,255]),
++    }
++    out
++}
++fn category_at(pos:(u32,u32), screen:(u32,u32))->Option<usize>{
++    let (w,h)=screen;
++    let scale=(h/540).max(1);
++    let (mw,mh)=size(scale);
++    let x=(pos.0.checked_sub(w.saturating_sub(mw)/2)?/scale).checked_sub(RIM)?;
++    let y=(pos.1.checked_sub(h.saturating_sub(mh)/2)?/scale).checked_sub(RIM)?;
++    if y/CELL.1!=2 {return None;}
++    let mut end=0;
++    TABS.iter().position(|t|{end+=t.len() as u32+2; x/CELL.0<end})
++}
++// Render the large settings surface only when its contents change.
++// The small persistent FPS strip retains the original bitmap path.
++fn settings_surface(format:DXGI_FORMAT, lines:&[String], scale:u32, pitch:usize)->Option<Vec<u8>> {
++    use windows::Win32::Graphics::Gdi::*;
++    use windows::Win32::Foundation::COLORREF;
++    use windows::core::w;
++    let bytes=colours(format)?[0].len();
++    let (width,height)=size(scale);
++    let mut info=BITMAPINFO::default();
++    info.bmiHeader.biSize=std::mem::size_of::<BITMAPINFOHEADER>() as u32;
++    info.bmiHeader.biWidth=width as i32;
++    info.bmiHeader.biHeight=-(height as i32);
++    info.bmiHeader.biPlanes=1;
++    info.bmiHeader.biBitCount=32;
++    let mut ptr=std::ptr::null_mut();
++    let s=scale as i32;
++    let color=|v:u32| COLORREF(((v&255)<<16)|(v&65280)|(v>>16));
++    // SAFETY: this function owns the memory DC, DIB, brushes and fonts. No
++    // pointer escapes, and the DC is destroyed before its selected objects.
++    unsafe {
++        let dc=CreateCompatibleDC(None);
++        if dc.0.is_null(){return None;}
++        let Ok(bitmap)=CreateDIBSection(Some(dc),&info,DIB_RGB_COLORS,&mut ptr,None,0) else {let _=DeleteDC(dc);return None;};
++        let old=SelectObject(dc,bitmap.into());
++        if ptr.is_null() || old.0.is_null(){
++            let _=DeleteDC(dc);let _=DeleteObject(bitmap.into());return None;
++        }
++        let fonts=[(8,600),(7,500),(9,800)].map(|(h,weight)|CreateFontW(-h*s,0,0,0,weight,0,0,0,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,0,w!("Segoe UI")));
++        let _=SetBkMode(dc,TRANSPARENT);
++        let fill=|left,top,right,bottom,c|{
++            let brush=CreateSolidBrush(color(c));
++            FillRect(dc,&RECT{left:left*s,top:top*s,right:right*s,bottom:bottom*s},brush);
++            let _=DeleteObject(brush.into());
++        };
++        let text=|st:&str,l:i32,t:i32,r:i32,c:u32,font:usize,align:DRAW_TEXT_FORMAT|{
++            if st.is_empty(){return;}
++            let mut u:Vec<u16>=st.encode_utf16().collect();
++            SelectObject(dc,fonts[font].into());
++            SetTextColor(dc,color(c));
++            DrawTextW(dc,&mut u,&mut RECT{left:l*s,top:t*s,right:r*s,bottom:(t+9)*s},align|DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX|DT_END_ELLIPSIS);
++        };
++        let (pink,aqua,white,muted,dark)=(0xff69a7,0x75ede0,0xfff8fa,0xbcbad4,0x100f20);
++        fill(0,0,368,269,dark);
++        fill(0,0,368,15,0x33203c);
++        fill(0,0,243,1,pink);fill(243,0,368,1,aqua);
++        let home=lines[0].contains("MAIN MENU");
++        for (i,line) in lines.iter().enumerate(){
++            if line.is_empty(){continue;}
++            let y=4+9*i as i32;
++            let sel=line.starts_with('>');
++            let clean=line.trim_start_matches('>').trim();
++            if i==0 {
++                text(clean,10,y,359,white,2,DT_LEFT);
++            } else if i==1 {
++                text(clean,10,y,359,muted,1,DT_LEFT);
++            } else if i==2 && TABS.iter().any(|t|line.contains(&format!("<{t}>"))) {
++                let mut left=4;
++                for name in TABS {
++                    let right=left+6*(name.len() as i32+2);
++                    let active=line.contains(&format!("<{name}>"));
++                    fill(left,y,right-1,y+9,if active {aqua}else{0x25243b});
++                    text(name,left,y,right-1,if active {dark}else{white},1,DT_CENTER);
++                    left=right;
++                }
++            } else if i>=24 {
++                text(clean,10,y,359,if i==27 {aqua}else{muted},1,DT_LEFT);
++            } else {
++                fill(5,y,363,y+9,if sel {pink}else if i%2==0 {0x1e1c31}else{0x17162a});
++                let fg=if sel {dark}else{white};
++                let accent=if sel {dark}else{aqua};
++                if home && i<=10 {
++                    let (name,desc)=clean.split_once('/').unwrap_or((clean,""));
++                    text(name.trim(),12,y,143,fg,0,DT_LEFT);
++                    text(desc.trim(),145,y,353,accent,1,DT_LEFT);
++                } else if home && i==12 {
++                    text(clean,12,y,356,pink,0,DT_LEFT);
++                } else if let Some((name,value))=clean.split_once("  ").filter(|(_,v)|!v.trim().is_empty()) {
++                    text(name,12,y,178,fg,0,DT_LEFT);
++                    text(value.trim(),182,y,355,accent,0,DT_LEFT);
++                } else {
++                    text(clean,12,y,355,fg,0,DT_LEFT);
++                }
++            }
++        }
++        fill(6,216,362,217,0x483455);
++        let _=GdiFlush();
++        // The top-down 32-bit DIB contains exactly width*height BGRA pixels.
++        let src=std::slice::from_raw_parts(ptr.cast::<u8>(),width as usize*height as usize*4);
++        let mut result=vec![0u8;pitch*height as usize];
++        let mut last=([0u8;3],ink(format,[0;3]));
++        for (row,dst) in src.chunks_exact(width as usize*4).zip(result.chunks_exact_mut(pitch)){
++            for (p,d) in row.chunks_exact(4).zip(dst.chunks_exact_mut(bytes)){
++                let rgb=[p[2],p[1],p[0]];
++                if rgb!=last.0 {last=(rgb,ink(format,rgb));}
++                d.copy_from_slice(&last.1[..bytes]);
++            }
++        }
++        let _=DeleteDC(dc);
++        for font in fonts {let _=DeleteObject(font.into());}
++        let _=DeleteObject(bitmap.into());
++        Some(result)
++    }
++}
++
++fn painted(format:DXGI_FORMAT, lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
+     let (width, height) = size(scale);
++    if lines.len()>1 && let Some(pic)=settings_surface(format,lines,scale,pitch){return pic;}
++    let palette=[[12,12,26],[25,23,44],[255,250,250],[100,242,232],[255,92,156],[196,191,222],[72,29,81]].map(|rgb|ink(format,rgb));
+     let bytes = colours[0].len();
+     let mut out = vec![0; pitch * height as usize];
+     for y in 0..height / scale {
++        let row=y.checked_sub(RIM).map_or(usize::MAX,|v|(v/CELL.1) as usize);
+         let top = pitch * (y * scale) as usize;
+         for x in 0..width / scale {
+-            let colour = colours[usize::from(lit(lines, x, y))];
++            let on=lit(lines,x,y);
++            let colour=if lines.len()==1 {colours[usize::from(on)]} else {
++                let selected=lines.get(row).is_some_and(|l|l.starts_with('>'));
++                let idx=if x<2 || y<2 {4} else if selected {if on {0} else {4}}
++                    else if row==0 {if on {2} else {6}}
++                    else if row==2 {if on {3} else {1}}
++                    else if on && row>=3+ROWS {5}
++                    else if on && x>RIM+29*CELL.0 {3}
++                    else if on {2} else {row%2};
++                &palette[idx][..bytes]
++            };
+             for i in 0..scale {
+                 let at = top + (x * scale + i) as usize * bytes;
+                 out[at..at + bytes].copy_from_slice(colour);
+@@ -1036,7 +1204,7 @@
+ 
+     fn write(&mut self, lines: &[String]) {
+         let Some(colours) = colours(self.format) else { return };
+-        let picture = painted(lines, self.scale, colours, self.pitch as usize);
++        let picture = painted(self.format,lines, self.scale, colours, self.pitch as usize);
+         self.turn = (self.turn + 1) % UPLOADS;
+         // SAFETY: a mapped upload buffer of the picture's size, which the card read frames ago.
+         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
+@@ -1097,7 +1265,7 @@
+                 }
+             })
+             .collect();
+-        Menu { started: values.clone(), launched: values.clone(), values, at: 0, tab: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None }
++        Menu { started: values.clone(), launched: values.clone(), values, at: 0, tab: HOME, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None }
+     }
+ 
+     fn open() -> bool {
+@@ -1117,6 +1285,7 @@
+ 
+     /// The rows shown, settings then actions.
+     fn rows(&self) -> Vec<usize> {
++        if self.tab==HOME {return (0..SECTIONS.len()).collect();}
+         (0..ITEMS.len() + ACTIONS.len()).filter(|r| !self.hidden(*r)).collect()
+     }
+ 
+@@ -1184,20 +1353,43 @@
+         if let Some(b) = &self.binds {
+             return self.bind_lines(b);
+         }
++        if self.tab==HOME {
++            let mut out=vec!["VICE KNIGHTS    /    MAIN MENU".to_string(),
++                "UP AND DOWN   SELECT WITH ENTER   F1 TO CLOSE".to_string(),String::new()];
++            for (i,name) in SECTIONS.iter().enumerate() {
++                out.push(format!("{} {name}",if self.at==i {">"} else {" "}));
++            }
++            out.push(String::new());
++            out.push("  SESSION SETTINGS".to_owned());
++            for var in [X_RES,DLSS,FRAMEGEN,"VICTORY_MENU_FPS","VICTORY_DSTORAGE_RESIDENT_MIB"] {
++                let var=if var==X_RES && self.value(CONSOLE)=="series-s" {S_RES} else {var};
++                if let Some(item)=ITEMS.iter().find(|i|i.var==var) {
++                    out.push(format!("  {:<27}  {}",item.label,shown_value(item,self.value(var))));
++                }
++            }
++            out.resize(24,String::new());
++            out.push("LIVE OPTIONS APPLY WHILE YOU PLAY.".into());
++            out.push("OTHER CHANGES APPLY ON THE NEXT START.".into());
++            out.push("OPEN A SECTION FOR SAVE AND SHADER TOOLS.".into());
++            out.push(String::new());
++            out.push("GAMEPLAY CAN CONTINUE WHILE THIS MENU IS OPEN.".into());
++            return out;
++        }
+         let visible = self.main_visible_rows();
+         let pad_help = "D-PAD PICK/CHANGE  A SELECTS  LB/RB OR PGUP/PGDN: PAGE";
+         let (title, help) = match crate::settings_pad_mode() {
+-            crate::SettingsPadMode::StickShortcut => ("SETTINGS       F1/ESC OR L3+R3 OR B/CIRCLE CLOSES", pad_help),
+-            crate::SettingsPadMode::MenuOnly => ("SETTINGS       F1/ESC OR B/CIRCLE CLOSES", pad_help),
+-            crate::SettingsPadMode::Off => ("SETTINGS                       F1 OR ESC CLOSES", "UP/DOWN PICK  LEFT/RIGHT CHANGE  PGUP/PGDN: PAGE"),
++            crate::SettingsPadMode::StickShortcut => ("SETTINGS       F1 CLOSE   B BACK", pad_help),
++            crate::SettingsPadMode::MenuOnly => ("SETTINGS       F1 CLOSE   B BACK", pad_help),
++            crate::SettingsPadMode::Off => ("SETTINGS                       F1 CLOSE   ESC BACK", "UP/DOWN PICK  LEFT/RIGHT CHANGE  PGUP/PGDN: PAGE"),
+         };
+-        let mut out = vec![title.to_owned(), help.to_owned(), tab_line(self.tab)];
++        let heading = format!("VICE KNIGHTS    /    {}    {}", TABS.get(self.tab).unwrap_or(&"OPTIONS"),title.trim_start_matches("SETTINGS").trim());
++        let mut out = vec![heading, help.to_owned(), tab_line(self.tab)];
+         for row in visible {
+             let cursor = if row == self.at { '>' } else { ' ' };
+             let line = if let Some(item) = ITEMS.get(row) {
+                 let value = &self.values[row];
+                 let shown = shown_value(item, value);
+-                let mark = if *value != self.started[row] { if live(item) { " *LIVE" } else { " *" } } else if live(item) { " LIVE" } else { "" };
++                let mark = if self.launched.get(row).unwrap_or(&self.started[row]) != value { if live(item) { " *LIVE" } else { " *RESTART" } } else if live(item) { " LIVE" } else { "" };
+                 format!("{cursor} {:<27} < {shown} >{mark}", item.label)
+             } else {
+                 format!("{cursor} {}", ACTIONS[row - ITEMS.len()])
+@@ -1941,8 +2133,18 @@
+                 pending_hit = cursor.and_then(|pos| self.hit_test(pos));
+                 continue;
+             }
++            if open && vk==VK_ESCAPE && self.tab<HOME {
++                self.at=self.tab+1;
++                self.tab=HOME;
++                self.changed=true;
++                self.note.clear();
++                pending_hit=None;
++                continue;
++            }
+             if vk == VK_F1 || (open && vk == VK_ESCAPE) {
+                 if !open && vk == VK_F1 {
++                    self.tab=HOME;
++                    self.at=0;
+                     crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
+                     crate::SETTINGS_MENU_WHEEL.store(0, Ordering::Relaxed);
+                     self.note.clear();
+@@ -1963,8 +2165,35 @@
+             if !open {
+                 continue;
+             }
++            if self.tab==HOME {
++                match vk {
++                    VK_UP | VK_LEFT => self.at=self.step(-1),
++                    VK_DOWN | VK_RIGHT => self.at=self.step(1),
++                    VK_ESCAPE | VK_RBUTTON => self.close_menu(),
++                    VK_RETURN | VK_LBUTTON => {
++                        if vk==VK_LBUTTON {
++                            let Some(hit)=pending_hit else {continue};
++                            self.at=hit.row;
++                        }
++                        if self.at==0 {self.close_menu();}
++                        else {
++                            self.tab=self.at-1;
++                            self.at=self.rows()[0];
++                        }
++                    }
++                    _=>{}
++                }
++                self.changed=true;
++                pending_hit=None;
++                continue;
++            }
+             if vk == VK_LBUTTON {
+-                self.handle_left_click(pending_hit);
++                if !self.picking && self.binds.is_none() && let Some(tab)=cursor.and_then(|pos|category_at(pos,self.backbuffer)) {
++                    self.tab=tab;
++                    self.at=self.rows()[0];
++                    self.note.clear();
++                    self.changed=true;
++                } else { self.handle_left_click(pending_hit); }
+                 pending_hit = cursor.and_then(|pos| self.hit_test(pos));
+                 continue;
+             }
+@@ -2334,6 +2563,49 @@
+ 
+     /// Every setting says what it does under the list, in lines that fit the box and that the
+     /// menu's letters can draw.
++    #[test]
++    fn vice_home_layout() {
++        use super::*;
++        let mut m=settings_test_menu();
++        m.tab=HOME;
++        m.at=0;
++        assert_eq!(m.rows().len(),SECTIONS.len());
++        assert_eq!(m.lines().len(),LINES as usize);
++        assert_eq!(m.step(-1),HOME);
++        assert!(m.lines()[3].contains("BACK TO GAME"));
++        for (k,v) in [(X_RES,"4k"),(DLSS,"dlaa"),(FRAMEGEN,"0"),("VICTORY_MENU_FPS","60"),("VICTORY_DSTORAGE_RESIDENT_MIB","2048")] {
++            let i=ITEMS.iter().position(|item|item.var==k).unwrap();
++            m.values[i]=v.to_string();
++        }
++        m.launched=m.values.clone();
++        for tab in [HOME,0,1,2,3,4,5,6] {
++            m.tab=tab;
++            m.at=m.rows()[0];
++            let lines=m.lines();
++            assert_eq!(lines.len(),LINES as usize);
++            assert!(lines.iter().all(|l|l.len()<=COLUMNS as usize));
++            let (w,h)=size(3);
++            let fmt=DXGI_FORMAT_R8G8B8A8_UNORM;
++            let pixels=painted(fmt,&lines,3,colours(fmt).unwrap(),(w*4) as usize);
++            assert_eq!(pixels.len(),(w*h*4) as usize);
++            if let Some(folder)=std::env::var_os("VK_TEST_MENU_IMAGES") {
++                std::fs::write(std::path::PathBuf::from(folder).join(format!("menu-{tab}-{w}-{h}.rgba")),pixels).unwrap();
++            }
++        }
++    }
++    #[test]
++    fn vice_settings_tabs() {
++        use super::*;
++        let (w,h)=size(2);
++        let mut x=0;
++        for (idx,tab) in TABS.iter().enumerate() {
++            assert_eq!(category_at(((1920-w)/2+(RIM+x*CELL.0+1)*2,(1080-h)/2+(RIM+CELL.1*2+1)*2),(1920,1080)),Some(idx));
++            x+=tab.len() as u32+2;
++        }
++        assert!(x<=COLUMNS);
++        assert_eq!(ink(DXGI_FORMAT_R16G16B16A16_FLOAT,[255;3]),[0,60,0,60,0,60,0,60]);
++        assert_eq!(ink(DXGI_FORMAT_R10G10B10A2_UNORM,[255;3])[..4],[255;4]);
++    }
+     #[test]
+     fn every_line_says_what_it_does() {
+         use super::{
