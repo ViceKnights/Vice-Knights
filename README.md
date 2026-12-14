@@ -2,6 +2,12 @@
 
 # Vice Knights
 
+## [Vice Knights VI 4.9.0.7](releases/R4.9.0.7/)
+
+[Download the standalone launcher source](releases/R4.9.0.7/Vice-Knights-VI-4.9.0.7-source.zip) · [Build steps and test results](releases/R4.9.0.7/)
+
+The Windows preview builds independently. Play opens a loading demonstration. The optional runtime patch adds an uncapped profile, fullscreen selection, live pipeline progress and memory fixes. It requires a matching runtime checkout. No game files or private media are included. Gameplay FPS remains unverified.
+
 ## 4.9.0.6 — Experimental launcher and streaming update
 
 [Source patch, build instructions and checksums](releases/R4.9.0.6/) · [Changelog](releases/R4.9.0.6/CHANGELOG.md)
