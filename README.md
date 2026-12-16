@@ -2,11 +2,22 @@
 
 # Vice Knights
 
+## City gameplay measurements · December 15, 2026
+
+We measured rendered frames on a Ryzen 7 9800X3D and GeForce RTX 4080 SUPER. DLSS Balanced rendered at 2227 × 1252 and output 3840 × 2160. Frame generation was off. Both runs used the same private runtime and a 40-second warmup.
+
+| Memory scan | Rendered FPS | Frames | Seconds | Mean frame time | Frames over 100 ms | Foreground checks |
+|---|---:|---:|---:|---:|---:|---:|
+| Separate scans | **22.4933** | 1,331 | 59.1731 | 44.46 ms | 7 | 29/29 |
+| Combined scan | **22.1839** | 1,293 | 58.2856 | 45.08 ms | 6 | 28/28 |
+
+All 2,624 frames matched successful DLSS evaluations and accepted presentations. None met the 16.67 ms budget for 60 rendered FPS. The camera turned toward the street during the combined run, and available memory differed between runs. This pair cannot establish which scan is faster.
+
 ## [Vice Knights VI 4.9.0.7](releases/R4.9.0.7/)
 
 [Download the standalone launcher source](releases/R4.9.0.7/Vice-Knights-VI-4.9.0.7-source.zip) · [Build steps and test results](releases/R4.9.0.7/)
 
-The Windows preview builds independently. Play opens a loading demonstration. The optional runtime patch adds an uncapped profile, fullscreen selection, live pipeline progress and memory fixes. It requires a matching runtime checkout. No game files or private media are included. Gameplay FPS remains unverified.
+The Windows preview builds independently. Play opens a loading demonstration. The optional runtime patch adds an uncapped profile, fullscreen selection, live pipeline progress and memory fixes. It requires a matching runtime checkout. No game files or private media are included. The standalone preview has no gameplay FPS measurement.
 
 ## 4.9.0.6 — Experimental launcher and streaming update
 
