@@ -2,6 +2,28 @@
 
 # Vice Knights
 
+## [Vice Knights VI 4.9.0.10](releases/R4.9.0.10/) · Windows launcher preview
+
+[Download the launcher source](https://github.com/ViceKnights/Vice-Knights/raw/refs/heads/main/releases/R4.9.0.10/Vice-Knights-VI-4.9.0.10-source.zip) · [Build instructions and SHA-256](releases/R4.9.0.10/) · [PortWatch launcher page](https://portwatch-vi.xyz/mods/#vice-knights-vi)
+
+Press **2** for 1440p Balanced or **4** for 4K Quality. The new **Preset** selector shows **Custom** when you change settings. You can try both profiles without changing your saved settings. The extracted source passed 15 tests and built on Windows x64.
+
+**Play opens a loading demonstration.** The gameplay runtime remains private. The public preview has no gameplay FPS result or PortWatch Lab ranking.
+
+## City measurements · December 16, 2026
+
+The latest verified stationary city sample averaged **23.79 rendered FPS** over 58.33 seconds. We used a Ryzen 7 9800X3D, GeForce RTX 4080 SUPER and Series X settings. DLSS Quality rendered at 2560 × 1440 and Balanced at 2227 × 1252. Both output 3840 × 2160 with ray tracing and frame generation off.
+
+| Private build | DLSS | Rendered FPS | Frames | Seconds | Frames over 100 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `9e3af3e` | Quality | 23.79 | 1,388 | 58.33 | 7 |
+| `8034479` | Quality | 22.99 | 1,366 | 59.41 | 12 |
+| `eea24e0` | Quality | 19.43 | 1,156 | 59.50 | 51 |
+| `8034479` | Balanced | 24.89 | 1,472 | 59.14 | 4 |
+| `eea24e0` | Balanced | 25.49 | 1,508 | 59.17 | 4 |
+
+Each row covers one foreground sample from a private development build. Available memory and background activity varied. These runs do not establish sustained driving performance or qualify as Lab scores.
+
 ## City gameplay measurements · December 15, 2026
 
 We measured rendered frames on a Ryzen 7 9800X3D and GeForce RTX 4080 SUPER. DLSS Balanced rendered at 2227 × 1252 and output 3840 × 2160. Frame generation was off. Both runs used the same private runtime and a 40-second warmup.
